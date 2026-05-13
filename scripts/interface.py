@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+import logging, os, re, select, signal, sys
+import termios, threading, time, tty
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import (QoSProfile, ReliabilityPolicy, DurabilityPolicy,
+                        HistoryPolicy)
+
+from std_msgs.msg   import Int32MultiArray
+from pecka_tvmc.msg import (PidConstants, PidLimits, TargetPoint,
+                             ControlMode, Command, SensorData,
+                             ThrustVector, Thrust)
+
+# ── Kill ALL logging before anything else
+logging.disable(logging.CRITICAL)
+os.environ["RCUTILS_LOGGING_BUFFERED_STREAM"] = "1"
+os.environ["RCUTILS_LOG_SEVERITY_THRESHOLD"]  = "FATAL"
+
+# ── ANSI
+R   = "\033[0m"
+B   = "\033[1m"
+DIM = "\033[2m"
+RD  = "\033[91m"
+GR  = "\033[92m"
+YL  = "\033[93m"
+CY  = "\033[96m"
+WH  = "\033[97m"
+HC  = "\033[?25l"
+SC  = "\033[?25h"
+CLS = "\033[2J\033[H"
+HOME= "\033[H"
+EL  = "\033[K"
+
+_ANSI = re.compile(r"\033\[[0-9;?]*[mJHlh]")
+
+def vlen(text: str) -> int:
+    return len(_ANSI.sub("", text))
+
+def s(*codes: str) -> str:
+    return "".join(codes)
+
+# ── Renderer
+_render_lock = threading.Lock()
+
+def _line(content: str, width: int) -> str:
+    pad = max(0, width - vlen(content))
+    return content + " " * pad + EL + "\r\n"
+
+def _render(frame: str) -> None:
+    with _render_lock:
+        os.write(sys.stdout.fileno(), (HOME + frame).encode())
+
+# ── Box builder
+IW = 70      # inner visible width (between │ walls)
+
+def _top() -> str:
+    return _line(s(CY) + "┌" + "─" * IW + "┐" + R, IW + 2)
+
+def _sep() -> str:
+    return _line(s(CY) + "├" + "─" * IW + "┤" + R, IW + 2)
+
+def _bot() -> str:
+    return _line(s(CY) + "└" + "─" * IW + "┘" + R, IW + 2)
+
+def _row(content: str) -> str:
+    """Wrap content in │ borders, padding to IW inner width."""
+    pad = max(0, IW - 1 - vlen(content))
+    return _line(s(CY) + "│" + R + " " + content + " " * pad + s(CY) + "│" + R, IW + 2)
+
+# ── DoF definitions
+SURGE, SWAY, HEAVE, ROLL, PITCH, YAW = 0, 1, 2, 3, 4, 5
+DOF_NAMES    = ["SURGE", "SWAY",  "HEAVE", "ROLL",  "PITCH", "YAW"]
+DOF_UNITS    = ["N",     "N",     "m",     "°",     "°",     "°"]
+DOF_FEEDBACK = [False,   False,   True,    True,    True,    True]
+DOF_COUNT    = 6
+
+
+# ── PID presets (ported 1-to-1 from the original controller.py)
+HEAVE_KP       = -25.0;  HEAVE_KI  =  0.0;   HEAVE_KD  =  60.0
+HEAVE_TARGET   =  0.35 - (-0.08)              # 0.43
+HEAVE_DEADBAND =  0.05;  HEAVE_OFFSET = 0.0
+
+PITCH_KP       = -0.25;  PITCH_KI  =  0.0;   PITCH_KD  =  50.0
+PITCH_TARGET   =  0.0  - (-5.0)               # 5.0
+PITCH_DEADBAND =  1.0
+
+ROLL_KP        =  0.0;   ROLL_KI   =  0.0;   ROLL_KD   =   0.0
+ROLL_TARGET    =  3.0;   ROLL_DEADBAND = 1.0
+
+YAW_KP         = -2.0;   YAW_KI    =  0.02;  YAW_KD    =  12.0
+YAW_TARGET     =  161.0 - (-7.3)              # 168.3
+YAW_DEADBAND   =  0.05
+
+PID_OUT_MIN  = -10.0
+PID_OUT_MAX  =  10.0
+PID_INT_MIN  = -25.0
+PID_INT_MAX  =  25.0
+
+# ── Manual thrust magnitude
+MANUAL_THRUST = 50.0
+
+# ── Key maps
+KEY_THRUST: dict[str, tuple[int, float]] = {
+    "w": (SURGE,  MANUAL_THRUST),  "s": (SURGE, -MANUAL_THRUST),
+    "a": (YAW,   -MANUAL_THRUST),  "d": (YAW,    MANUAL_THRUST),
+    "z": (HEAVE,  MANUAL_THRUST),  "x": (HEAVE, -MANUAL_THRUST),
+    "v": (SWAY,   MANUAL_THRUST),  "b": (SWAY,  -MANUAL_THRUST),
+    "q": (ROLL,   MANUAL_THRUST),  "e": (ROLL,  -MANUAL_THRUST),
+    "u": (PITCH,  MANUAL_THRUST),  "i": (PITCH, -MANUAL_THRUST),
+}
+KEY_PID: dict[str, int] = {
+    "h": HEAVE, "j": PITCH, "k": ROLL, "l": YAW,
+}
+
+# ── Keyboard
+class KB:
+    def __init__(self):
+        self._fd  = sys.stdin.fileno()
+        self._old = termios.tcgetattr(self._fd)
+
+    def __enter__(self):
+        tty.setraw(self._fd)
+        return self
+
+    def __exit__(self, *_):
+        termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
+
+    def read(self, timeout: float) -> "str|None":
+        r, _, _ = select.select([sys.stdin], [], [], timeout)
+        if not r:
+            return None
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            r2, _, _ = select.select([sys.stdin], [], [], 0.02)
+            if r2:
+                try: sys.stdin.read(4)
+                except Exception: pass
+                return None          # arrow / function sequence — swallow
+            return "ESC"             # bare ESC → quit
+        return ch
+
+
+# ── Controller node
+class ROVController(Node):
+
+    def __init__(self):
+        super().__init__("rov_controller")
+
+        self._lock       = threading.Lock()
+        self._running    = True
+
+        self._thrust_cmd = [0.0] * DOF_COUNT   # commanded thrust per DoF
+        self._pid_on     = [False] * DOF_COUNT  # closed-loop flags
+
+        # Live sensor data
+        self._depth   = 0.0
+        self._roll    = 0.0
+        self._pitch   = 0.0
+        self._yaw     = 0.0
+        self._thrust_fb: list[float] = []
+        self._pwm_fb:    list[int]   = []
+
+        self._status = "Ready — hold a key to thrust  |  h/j/k/l to toggle PID"
+
+        sensor_qos = QoSProfile(
+            depth=10,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        cmd_qos = QoSProfile(
+            depth=50,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+
+        # ── Publishers
+        self._pub_thrust = self.create_publisher(
+            Thrust, "pecka_tvmc/control/thrust", cmd_qos)
+        self._pub_mode   = self.create_publisher(
+            ControlMode, "pecka_tvmc/control/control_mode", cmd_qos)
+        self._pub_pid_k  = self.create_publisher(
+            PidConstants, "pecka_tvmc/control/pid_constants", cmd_qos)
+        self._pub_pid_l  = self.create_publisher(
+            PidLimits, "pecka_tvmc/control/pid_limits", cmd_qos)
+        self._pub_target = self.create_publisher(
+            TargetPoint, "pecka_tvmc/control/target_point", cmd_qos)
+        self._pub_cmd    = self.create_publisher(
+            Command, "pecka_tvmc/control/command", cmd_qos)
+
+        # ── Subscribers
+        self.create_subscription(
+            ThrustVector, "pecka_tvmc/thrust",     self._on_thrust,  sensor_qos)
+        self.create_subscription(
+            Int32MultiArray, "/control/pwm",      self._on_pwm,     sensor_qos)
+        self.create_subscription(
+            SensorData, "/pecka_tvmc/sensor_data",
+            self._on_sensor_data, sensor_qos)
+
+        self._pub_zero_thrust()
+
+    # ── Subscriber callbacks
+    def _on_sensor_data(self, msg: SensorData):
+        with self._lock:
+            self._depth = msg.depth
+            self._roll  = msg.roll
+            self._pitch = msg.pitch
+            self._yaw   = msg.yaw
+
+    def _on_thrust(self, msg: ThrustVector):
+        with self._lock:
+            self._thrust_fb = list(msg.thrust) if msg.thrust else []
+
+    def _on_pwm(self, msg: Int32MultiArray):
+        with self._lock:
+            self._pwm_fb = list(msg.data)
+
+    # ── Thrust
+    def _pub_zero_thrust(self):
+        """Send zero Thrust message for every DoF."""
+        with self._lock:
+            self._thrust_cmd = [0.0] * DOF_COUNT
+        for dof in range(DOF_COUNT):
+            msg = Thrust()
+            msg.dof    = dof
+            msg.thrust = 0.0
+            self._pub_thrust.publish(msg)
+
+    def _pub_thrust_now(self):
+        """Publish the current _thrust_cmd for every DoF (no reset)."""
+        with self._lock:
+            snapshot = list(self._thrust_cmd)
+        for dof, val in enumerate(snapshot):
+            msg = Thrust()
+            msg.dof    = dof
+            msg.thrust = float(val)
+            self._pub_thrust.publish(msg)
+
+    def set_thrust(self, dof: int, value: float):
+        if self._pid_on[dof]:
+            return
+        with self._lock:
+            self._thrust_cmd[dof] = value
+        msg = Thrust()
+        msg.dof    = dof
+        msg.thrust = float(value)
+        self._pub_thrust.publish(msg)
+
+    def release_thrust(self, dof: int):
+        with self._lock:
+            self._thrust_cmd[dof] = 0.0
+        msg = Thrust()
+        msg.dof    = dof
+        msg.thrust = 0.0
+        self._pub_thrust.publish(msg)
+
+    # ── PID
+    def pid_enable(self, dof: int):
+        if not DOF_FEEDBACK[dof]:
+            self._status = (f"✗ {DOF_NAMES[dof]} has no position feedback — "
+                            f"closed-loop blocked")
+            return
+
+        # Zero manual thrust before handing over to PID
+        with self._lock:
+            self._thrust_cmd[dof] = 0.0
+        self._pub_thrust_now()
+
+        # Build preset for this DoF — all numeric fields explicitly float
+        if dof == HEAVE:
+            k  = PidConstants(dof=dof, kp=HEAVE_KP, ki=HEAVE_KI, kd=HEAVE_KD,
+                              acceptable_error=HEAVE_DEADBAND, ko=HEAVE_OFFSET)
+            lm = PidLimits(dof=dof,
+                           output_min=PID_OUT_MIN,  output_max=PID_OUT_MAX,
+                           integral_min=PID_INT_MIN, integral_max=PID_INT_MAX)
+            t  = TargetPoint(dof=dof, target=HEAVE_TARGET)
+
+        elif dof == PITCH:
+            k  = PidConstants(dof=dof, kp=PITCH_KP, ki=PITCH_KI, kd=PITCH_KD,
+                              acceptable_error=PITCH_DEADBAND, ko=0.0)
+            lm = PidLimits(dof=dof,
+                           output_min=PID_OUT_MIN,  output_max=PID_OUT_MAX,
+                           integral_min=PID_INT_MIN, integral_max=PID_INT_MAX)
+            t  = TargetPoint(dof=dof, target=PITCH_TARGET)
+
+        elif dof == ROLL:
+            k  = PidConstants(dof=dof, kp=ROLL_KP, ki=ROLL_KI, kd=ROLL_KD,
+                              acceptable_error=ROLL_DEADBAND, ko=0.0)
+            lm = PidLimits(dof=dof,
+                           output_min=PID_OUT_MIN,  output_max=PID_OUT_MAX,
+                           integral_min=PID_INT_MIN, integral_max=PID_INT_MAX)
+            t  = TargetPoint(dof=dof, target=ROLL_TARGET)
+
+        elif dof == YAW:
+            k  = PidConstants(dof=dof, kp=YAW_KP, ki=YAW_KI, kd=YAW_KD,
+                              acceptable_error=YAW_DEADBAND, ko=0.0)
+            lm = PidLimits(dof=dof,
+                           output_min=PID_OUT_MIN,  output_max=PID_OUT_MAX,
+                           integral_min=PID_INT_MIN, integral_max=PID_INT_MAX)
+            t  = TargetPoint(dof=dof, target=YAW_TARGET)
+
+        else:
+            self._status = f"✗ No PID preset for {DOF_NAMES[dof]}"
+            return
+
+        self._pub_pid_k.publish(k)
+        self._pub_pid_l.publish(lm)
+        self._pub_target.publish(t)
+
+        m = ControlMode()
+        m.dof  = dof
+        m.mode = ControlMode.CLOSED_LOOP
+        self._pub_mode.publish(m)
+
+        with self._lock:
+            self._pid_on[dof] = True
+        self._status = f"✓ {DOF_NAMES[dof]} PID enabled"
+
+    def pid_disable(self, dof: int):
+        m = ControlMode()
+        m.dof  = dof
+        m.mode = ControlMode.OPEN_LOOP
+        self._pub_mode.publish(m)
+        with self._lock:
+            self._pid_on[dof] = False
+        self._status = f"✓ {DOF_NAMES[dof]} PID disabled"
+
+    def pid_toggle(self, dof: int):
+        if self._pid_on[dof]:
+            self.pid_disable(dof)
+        else:
+            self.pid_enable(dof)
+
+    def reset_all(self):
+        c = Command()
+        c.command = Command.RESET_THRUSTERS
+        self._pub_cmd.publish(c)
+        for dof in range(DOF_COUNT):
+            m = ControlMode()
+            m.dof  = dof
+            m.mode = ControlMode.OPEN_LOOP
+            self._pub_mode.publish(m)
+        with self._lock:
+            self._thrust_cmd = [0.0] * DOF_COUNT
+            self._pid_on     = [False] * DOF_COUNT
+            self._status     = "✓ All thrusters reset, all PIDs off"
+        self._pub_zero_thrust()
+
+    # ── Frame builder
+    def _frame(self, held_keys: "dict[str, float]") -> str:
+        with self._lock:
+            thrust_cmd = list(self._thrust_cmd)
+            pid_on     = list(self._pid_on)
+            depth      = self._depth
+            roll       = self._roll
+            pitch      = self._pitch
+            yaw        = self._yaw
+            thrust_fb  = list(self._thrust_fb)
+            pwm_fb     = list(self._pwm_fb)
+            status     = self._status
+
+        now = time.monotonic()
+        active_dofs = {KEY_THRUST[k][0]
+                       for k, u in held_keys.items()
+                       if now < u and k in KEY_THRUST}
+
+        out = []
+
+        # ── Header
+        out.append(_top())
+        out.append(_row(s(CY, B) + "  pecka_tvmc  ─  ROV Controller" + R))
+        out.append(_sep())
+
+        # ── DoF status table
+        out.append(_row(
+            s(DIM) +
+            f"{'DoF':<6}  {'Mode':<8}  {'Thrust':>8}  "
+            f"{'Target':>8}  {'Current':>8}  {'PID':<6}" +
+            R
+        ))
+        out.append(_row(s(DIM) + "-" * 62 + R))
+
+        for i in range(DOF_COUNT):
+            tc    = thrust_cmd[i]
+            is_pid = pid_on[i]
+            is_act = (i in active_dofs)
+            fb     = DOF_FEEDBACK[i]
+
+            # ── Plain-text column strings (widths are exact)
+            name_p = f"{DOF_NAMES[i]:<6}"                 # 6
+
+            if is_pid:
+                mode_p = "CLOSED  "                        # 8
+            elif is_act:
+                mode_p = "MANUAL  "                        # 8
+            else:
+                mode_p = "OPEN    "                        # 8
+
+            if is_pid:
+                thr_p = " (PID)  "                        # 8
+            else:
+                thr_p = f"{tc:>+8.1f}"                    # 8
+
+            if not fb:
+                tgt_p = "     n/a"                        # 8
+                cur_p = "     n/a"                        # 8
+            else:
+                cur_map = {HEAVE: depth, ROLL: roll,
+                           PITCH: pitch, YAW:  yaw}
+                tgt_map = {HEAVE: HEAVE_TARGET, PITCH: PITCH_TARGET,
+                           ROLL:  ROLL_TARGET,  YAW:   YAW_TARGET}
+                tgt_v = tgt_map.get(i, 0.0)
+                cur_v = cur_map.get(i, 0.0)
+                tgt_p = f"{tgt_v:>+8.3f}"                # 8
+                cur_p = f"{cur_v:>+8.3f}"                # 8
+
+            if not fb:
+                pid_p = "n/a   "                          # 6
+            elif is_pid:
+                pid_p = "◉ ON  "                          # 6
+            else:
+                pid_p = "○ OFF "                          # 6
+
+            # ── Colour each column then concatenate
+            name_c = s(B, YL) if (is_act or is_pid) else s(DIM)
+
+            if is_pid:
+                mode_c = GR
+            elif is_act:
+                mode_c = YL
+            else:
+                mode_c = DIM
+
+            if is_pid:
+                thr_c = DIM
+            elif is_act:
+                thr_c = GR if tc > 0 else (RD if tc < 0 else YL)
+            else:
+                thr_c = DIM
+
+            tgt_c = CY
+            if not fb:
+                cur_c = DIM
+            elif is_pid:
+                dband = {HEAVE: HEAVE_DEADBAND, PITCH: PITCH_DEADBAND,
+                         ROLL:  ROLL_DEADBAND,  YAW:   YAW_DEADBAND}.get(i, 1.0)
+                cur_c = GR if abs(float(cur_p) - float(tgt_p)) <= dband else WH
+            else:
+                cur_c = WH
+
+            pid_c = GR if is_pid else DIM
+
+            row = (s(name_c) + name_p + R + "  " +
+                   s(mode_c) + mode_p + R + "  " +
+                   s(thr_c)  + thr_p  + R + "  " +
+                   s(tgt_c)  + tgt_p  + R + "  " +
+                   s(cur_c)  + cur_p  + R + "  " +
+                   s(pid_c)  + pid_p  + R)
+            out.append(_row(row))
+
+        out.append(_sep())
+
+        # ── Sensor data
+        out.append(_row(
+            s(DIM) + "Depth"    + R + f" {depth:>+8.3f} m   " +
+            s(DIM) + "Roll"     + R + f" {roll:>+7.2f}  " +
+            s(DIM) + "Pitch"    + R + f" {pitch:>+7.2f}  " +
+            s(DIM) + "Yaw"      + R + f" {yaw:>+8.2f}"
+        ))
+        if thrust_fb:
+            thr_str = "  ".join(f"{t:>+6.1f}" for t in thrust_fb[:8])
+            out.append(_row(s(DIM) + "Thrust" + R + "  " + thr_str))
+        if pwm_fb:
+            pwm_str = "  ".join(f"{p:>4d}" for p in pwm_fb[:8])
+            out.append(_row(s(DIM) + "PWM   " + R + "  " + pwm_str))
+
+        out.append(_sep())
+
+        # ── Key legend
+        def lk(k: str) -> str: return s(YL, B) + f"[{k}]" + R
+
+        out.append(_row(
+            lk("w/s") + " Surge    " + lk("a/d") + " Yaw    " +
+            lk("z/x") + " Heave    " + lk("v/b") + " Sway"))
+        out.append(_row(
+            lk("q/e") + " Roll     " + lk("u/i") + " Pitch"))
+        out.append(_row(
+            lk("h") + " Heave PID   " + lk("j") + " Pitch PID   " +
+            lk("k") + " Roll PID    " + lk("l") + " Yaw PID"))
+        out.append(_row(
+            lk("r") + " Reset all    " + lk("ESC") + " Quit"))
+        out.append(_sep())
+
+        # ── Status
+        sc = GR if status.startswith("✓") else (RD if status.startswith("✗") else YL)
+        out.append(_row(s(sc) + status[: IW - 2] + R))
+        out.append(_bot())
+
+        for _ in range(4):
+            out.append(EL + "\r\n")
+
+        return "".join(out)
+
+    # ── Main loop
+    def run(self) -> None:
+        held_keys:  dict[str, float] = {}
+        HOLD_GRACE = 0.5
+        dt         = 1.0 / 12
+        last_draw  = 0.0
+
+        os.write(sys.stdout.fileno(), (CLS + HC).encode())
+
+        with KB() as kb:
+            while self._running and rclpy.ok():
+                ch  = kb.read(timeout=dt)
+                now = time.monotonic()
+
+                if ch is None:
+                    # Release keys whose grace window has expired
+                    expired = [k for k, until in held_keys.items()
+                                if now > until]
+                    for k in expired:
+                        del held_keys[k]
+                        if k in KEY_THRUST:
+                            self.release_thrust(KEY_THRUST[k][0])
+                    if expired:
+                        still = [KEY_THRUST[k][0]
+                                 for k in held_keys if k in KEY_THRUST]
+                        if not still:
+                            self._status = "Released — all neutral"
+
+                    # Re-publish thrust for still-held keys every loop tick
+                    # so the motion_controller setpoint watchdog doesn't fire
+                    for k, until in held_keys.items():
+                        if now < until and k in KEY_THRUST:
+                            dof, val = KEY_THRUST[k]
+                            if not self._pid_on[dof]:
+                                self.set_thrust(dof, val)
+
+                else:
+                    if ch in ("ESC", "\x03", "\x04"):
+                        break
+
+                    elif ch in KEY_THRUST:
+                        dof, val = KEY_THRUST[ch]
+                        held_keys[ch] = now + HOLD_GRACE
+                        if self._pid_on[dof]:
+                            self._status = (f"  {DOF_NAMES[dof]} is in PID mode — "
+                                            f"manual thrust blocked")
+                        else:
+                            self.set_thrust(dof, val)
+                            self._status = (
+                                f"  {DOF_NAMES[dof]} "
+                                f"{'FWD' if val > 0 else 'REV'} "
+                                f"@ {MANUAL_THRUST:.0f} — release to stop")
+
+                    elif ch in KEY_PID:
+                        self.pid_toggle(KEY_PID[ch])
+
+                    elif ch in ("r", "R"):
+                        held_keys.clear()
+                        self.reset_all()
+
+                if now - last_draw >= dt:
+                    _render(self._frame(held_keys))
+                    last_draw = now
+
+        self._running = False
+        self._pub_zero_thrust()
+        os.write(sys.stdout.fileno(), (SC + "\r\n").encode())
+
+    def destroy_node(self):
+        self._pub_zero_thrust()
+        super().destroy_node()
+
+
+# ── Entry point
+def main():
+    os.environ["RCUTILS_LOGGING_BUFFERED_STREAM"] = "1"
+    os.environ["RCUTILS_LOG_SEVERITY_THRESHOLD"]  = "FATAL"
+
+    rclpy.init()
+    node = ROVController()
+
+    def _sig(_s, _f): node._running = False
+    signal.signal(signal.SIGINT,  _sig)
+    signal.signal(signal.SIGTERM, _sig)
+
+    spin_t = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
+    spin_t.start()
+
+    try:
+        node.run()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+        spin_t.join(timeout=2.0)
+        print("Goodbye.")
+
+
+if __name__ == "__main__":
+    main()

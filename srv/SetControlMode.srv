@@ -1,0 +1,6 @@
+uint8  dof
+uint8  mode
+bool   apply_all
+---
+bool   success
+string message

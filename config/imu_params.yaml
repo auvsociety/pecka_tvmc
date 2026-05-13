@@ -1,0 +1,22 @@
+# pecka_tvmc — IMU Bridge Parameters
+# Xsens MTi-610 (via xsens_mti_driver, ROS2 Humble)
+
+imu_bridge:
+  ros__parameters:
+    imu_frame_id:  "imu_link"
+    base_frame_id: "base_link"
+    imu_topic: "/imu/data"        # published by xsens_mti_driver
+
+    # Mounting offset of IMU relative to vehicle CoM (metres)
+    imu_x: 0.0
+    imu_y: 0.0
+    imu_z: 0.0
+
+    # Rotational mounting offset (degrees)
+    # Set non-zero if the IMU x-axis does not align with the vehicle bow
+    imu_roll:  0.0
+    imu_pitch: 0.0
+    imu_yaw:   0.0
+
+    # Automatically publish current_point for ROLL/PITCH/YAW PIDs
+    auto_feed_current_point: true
