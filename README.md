@@ -2,7 +2,6 @@
 
 ROS 2 Humble port of `auvsociety/tvmc` + `tvmc-msg`, merged into one package.  
 
-
 ---
 
 ## What changed from rose_tvmc
@@ -53,49 +52,68 @@ ROS 2 Humble port of `auvsociety/tvmc` + `tvmc-msg`, merged into one package.
 
 ---
 
-## Topic map
+## Running the stack
 
+This package depends on a running **micro-ROS agent** to talk to the ESP32. The agent lives in a separate workspace (`~/microros_ws`) — see that workspace's own README for setup. Once both workspaces are built, run these in order.
+
+### 1 — micro-ROS agent (separate workspace)
+```bash
+source ~/microros_ws/install/setup.bash
+ros2 run micro_ros_agent micro_ros_agent serial --dev /dev/ttyUSB0 -b 115200
 ```
-xsens_mti_driver → /imu/data
-                         │
-                   ImuBridgeNode ──► /pecka_tvmc/sensor_data
-                         │                    │
-                         │           MotionControllerNode
-                         │                    │  pecka_tvmc/thrust_raw
-                         │                    ▼
-                         │             PwmBridgeNode ──► /control/pwm ──► ESP32
-                         │
-              pecka_tvmc/control/command
-              pecka_tvmc/control/control_mode
-              pecka_tvmc/control/target_point     ──► MotionControllerNode
-              pecka_tvmc/control/thrust
-              pecka_tvmc/control/pid_constants
-              pecka_tvmc/control/pid_limits
+Wait for it to report a connection before continuing.
+
+### 2 — pecka_tvmc stack
+```bash
+source ~/auv_ws/install/setup.bash
+ros2 launch pecka_tvmc pecka_tvmc.launch.py
+```
+
+### 3 — verify the ESP32 link is alive
+```bash
+source ~/auv_ws/install/setup.bash
+ros2 topic echo /sensors/depth
+```
+
+### 4 — test thrusters
+```bash
+source ~/auv_ws/install/setup.bash
+ros2 run pecka_tvmc thruster_test.py
 ```
 
 ---
 
-## Build and run
+## Running without watchdogs
+
+Useful for bench testing on dry land where the IMU may not be powered, or while debugging the controller without wanting the safe-state to keep interrupting you.
+
+The watchdogs are driven by two launch arguments: `imu_timeout_sec` and `setpoint_timeout_sec`. Set them to a very large value to effectively disable them — there is no dedicated "off" switch, so a large timeout (e.g. 1 hour) is the practical equivalent.
 
 ```bash
-# Build
-cd ~/auv_ws
-colcon build --packages-select pecka_tvmc --cmake-args -DCMAKE_BUILD_TYPE=Release
-source install/setup.bash
+ros2 launch pecka_tvmc pecka_tvmc.launch.py \
+  imu_timeout_sec:=3600.0 \
+  setpoint_timeout_sec:=3600.0
+```
 
-# Launch full stack (composition, single process)
-ros2 launch pecka_tvmc pecka_tvmc.launch.py
+Or set them live on an already-running node:
+```bash
+ros2 param set /motion_controller imu_timeout_sec 3600.0
+ros2 param set /motion_controller setpoint_timeout_sec 3600.0
+```
 
-# Custom IMU topic
-ros2 launch pecka_tvmc pecka_tvmc.launch.py imu_topic:=/xsens/imu/data
+> **Warning:** Disabling the watchdogs means if the IMU disconnects or the ground station stops sending setpoints mid-dive, thrusters will **not** automatically go to neutral. Only do this on the bench, never during an actual deployment.
 
-# Separate processes (easier debugging)
-ros2 launch pecka_tvmc pecka_tvmc.launch.py use_composition:=false
+To re-enable with normal safety margins:
+```bash
+ros2 param set /motion_controller imu_timeout_sec 0.5
+ros2 param set /motion_controller setpoint_timeout_sec 2.0
 ```
 
 ---
 
 ## Terminal tools
+
+All three tools use raw-mode terminal TUI (stable redraws, no screen corruption).
 
 ### `thruster_test.py`
 Publishes directly to `/control/pwm`. Hold a number key to spin that thruster; release to stop.
