@@ -42,6 +42,10 @@ ImuBridgeNode::ImuBridgeNode(const rclcpp::NodeOptions& opts)
 
   const std::string imu_topic = get_parameter("imu_topic").as_string();
 
+  sub_depth_ = create_subscription<std_msgs::msg::Float32>(
+    "/sensors/depth", sensor_qos_,
+    [this](std_msgs::msg::Float32::SharedPtr m){ last_depth_ = m->data; });
+
   sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(
       imu_topic, sensor_qos_,
       [this](sensor_msgs::msg::Imu::SharedPtr m){ imuCb(m); });
@@ -77,7 +81,7 @@ void ImuBridgeNode::imuCb(sensor_msgs::msg::Imu::SharedPtr msg) {
   sd.yaw        = yaw;
   sd.pitch      = pitch;
   sd.roll       = roll;
-  sd.depth      = 0.0f;       // filled by depth-sensor node
+  sd.depth      = last_depth_;
   sd.depth_rate = 0.0f;
   pub_sd_->publish(sd);
 

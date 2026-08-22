@@ -31,6 +31,9 @@ class ImuBridgeNode : public rclcpp::Node {
   rclcpp::Publisher<pecka_tvmc::msg::SensorData>::SharedPtr   pub_sd_;
   rclcpp::Publisher<pecka_tvmc::msg::CurrentPoint>::SharedPtr pub_cur_;
 
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr sub_depth_;
+  float last_depth_{0.0f};
+
   std::unique_ptr<tf2_ros::TransformBroadcaster>       tf_dyn_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> tf_static_;
 
