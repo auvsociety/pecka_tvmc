@@ -52,34 +52,95 @@ ROS 2 Humble port of `auvsociety/tvmc` + `tvmc-msg`, merged into one package.
 
 ---
 
+## External Driver & Workspace Setup
+
+All commands below assume you run them from the root of the respective ROS 2 workspace using relative paths (no hardcoded home or workspace directory names).
+
+### Serial / USB Permissions (one-time)
+```bash
+sudo usermod -aG dialout "$USER"   # log out and back in for group change to take effect
+```
+
+### micro-ROS Agent (`microros_ws`, separate workspace)
+```bash
+mkdir -p microros_ws/src && cd microros_ws
+source /opt/ros/humble/setup.bash
+git clone -b humble https://github.com/micro-ROS/micro_ros_setup.git src/micro_ros_setup
+rosdep update && rosdep install --from-paths src --ignore-src -y
+colcon build && source install/local_setup.bash
+ros2 run micro_ros_setup create_agent_ws.sh
+ros2 run micro_ros_setup build_agent.sh
+```
+
+### Xsens MTi-610 Driver (`xsens_ws`, separate workspace)
+```bash
+mkdir -p xsens_ws/src && cd xsens_ws
+source /opt/ros/humble/setup.bash
+git clone https://github.com/DEMCON/ros2_xsens_mti_driver.git src/ros2_xsens_mti_driver
+rosdep install --from-paths src --ignore-src -y
+colcon build --packages-select ros2_xsens_mti_driver
+```
+Configure port/baudrate or `scan_for_devices` in `src/ros2_xsens_mti_driver/param/xsens_mti_node.yaml` if needed.
+
+### Build & Test `pecka_tvmc` (from your AUV workspace root)
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --packages-select pecka_tvmc
+colcon test --packages-select pecka_tvmc
+colcon test-result --verbose
+```
+
+---
+
 ## Running the stack
 
-This package depends on a running **micro-ROS agent** to talk to the ESP32. The agent lives in a separate workspace (`~/microros_ws`) — see that workspace's own README for setup. Once both workspaces are built, run these in order.
+`pecka_tvmc.launch.py` starts `imu_bridge`, `motion_controller`, and `pwm_bridge`, and expects two external hardware drivers running in separate workspaces:
+- **micro-ROS agent** (`microros_ws`) — ESP32 PWM & depth bridge
+- **Xsens MTi-610 IMU driver** (`xsens_ws`, package `ros2_xsens_mti_driver`) — publishes `/imu/data` (`pecka_tvmc.launch.py` does **not** launch it automatically)
 
-### 1 — micro-ROS agent (separate workspace)
+Run these in separate terminals in order (each from its workspace root):
+
+### 1 — micro-ROS agent (from `microros_ws`)
 ```bash
-source ~/microros_ws/install/setup.bash
+source install/setup.bash
 ros2 run micro_ros_agent micro_ros_agent serial --dev /dev/ttyUSB0 -b 115200
 ```
 Wait for it to report a connection before continuing.
 
-### 2 — pecka_tvmc stack
+### 2 — Xsens MTi-610 IMU driver (from `xsens_ws`)
 ```bash
-source ~/auv_ws/install/setup.bash
+source install/setup.bash
+ros2 launch ros2_xsens_mti_driver xsens_mti_node.launch.py
+```
+Verify the IMU is detected and publishing `/imu/data` (default `scan_for_devices: true` in `src/ros2_xsens_mti_driver/param/xsens_mti_node.yaml`):
+```bash
+ros2 topic hz /imu/data
+ros2 topic echo --once /imu/data
+# Optional 3D orientation visualisation in RViz:
+# ros2 launch ros2_xsens_mti_driver display.launch.py
+```
+
+### 3 — `pecka_tvmc` stack (from your AUV workspace root)
+```bash
+source install/setup.bash
 ros2 launch pecka_tvmc pecka_tvmc.launch.py
 ```
+*(If your Xsens node publishes under a namespace or different topic, pass `imu_topic:=/your/imu/topic`.)*
 
-### 3 — verify the ESP32 link is alive
+### 4 — verify sensor links are alive (from your AUV workspace root)
 ```bash
-source ~/auv_ws/install/setup.bash
+source install/setup.bash
 ros2 topic echo /sensors/depth
+ros2 topic echo --qos-reliability best_effort /pecka_tvmc/sensor_data
 ```
 
-### 4 — test thrusters
+### 5 — test thrusters (standalone — stop `pecka_tvmc.launch.py` first)
 ```bash
-source ~/auv_ws/install/setup.bash
+source install/setup.bash
 ros2 run pecka_tvmc thruster_test.py
 ```
+
+For full thruster configuration and PID tuning steps, see [THRUSTER_AND_PID_GUIDE.md](THRUSTER_AND_PID_GUIDE.md).
 
 ---
 

@@ -18,17 +18,17 @@ Step-by-step field guide for verifying thruster wiring, configuring `config/conf
 
 ## 1. Phase 1 — Individual Thruster Mapping & `config/config.json`
 
-### 1.1 Start micro-ROS Bridge Only
+### 1.1 Start micro-ROS Bridge Only (from `microros_ws` root)
 ```bash
-source ~/microros_ws/install/setup.bash
+source install/setup.bash
 ros2 run micro_ros_agent micro_ros_agent serial --dev /dev/ttyUSB0 -b 115200
 ```
-Wait for the ESP32 agent connection confirmation.
+Wait for the ESP32 agent connection confirmation. *(See [README.md](README.md) if `microros_ws` or `xsens_ws` is not built yet.)*
 
-### 1.2 Spin Each Thruster Individually
+### 1.2 Spin Each Thruster Individually (from AUV workspace root)
 In a new terminal (without `pecka_tvmc.launch.py` running):
 ```bash
-source /home/piyush/pecka_ws/install/setup.bash
+source install/setup.bash
 ros2 run pecka_tvmc thruster_test.py
 ```
 
@@ -52,7 +52,7 @@ For every index `1..7` in `/control/pwm`, verify and write down:
 | `6` | `7` | e.g., Heave Right | Up / Down | |
 
 ### 1.4 Update `config/config.json`
-Edit `/home/piyush/pecka_ws/src/pecka_tvmc/config/config.json`:
+Edit `src/pecka_tvmc/config/config.json` (relative to your AUV workspace root):
 
 1. **`thrusterSpec`**:
    - `noOfThrusters`: total thruster count (`7`).
@@ -77,9 +77,8 @@ Edit `/home/piyush/pecka_ws/src/pecka_tvmc/config/config.json`:
    - **Rule of thumb for vectored 4-thruster frames**: `surge`, `sway`, and `yaw` must be **mutually orthogonal** (dot product = `0`). Never let `sway == ±yaw`.
    - If a thruster pushes opposite to your chosen positive DoF direction when given `+1`, flip its sign in that row (or swap two motor leads so all signs stay clean).
 
-Rebuild and run unit tests (which also check `thrustVectors` orthogonality):
+Rebuild and run unit tests from your AUV workspace root (which also check `thrustVectors` orthogonality):
 ```bash
-cd /home/piyush/pecka_ws
 source /opt/ros/humble/setup.bash
 colcon build --packages-select pecka_tvmc
 colcon test --packages-select pecka_tvmc
@@ -91,14 +90,14 @@ colcon test-result --verbose
 ## 2. Phase 2 — Open-Loop Allocation & Sensor Sign Check
 
 ### 2.1 Verify Open-Loop DoF Mixing (`interface.py`)
-For dry bench testing without an IMU connected, disable the IMU watchdog via a large timeout (`>= 3600.0`):
+For dry bench testing without an IMU connected, disable the IMU watchdog via a large timeout (`>= 3600.0`) from your AUV workspace root:
 ```bash
-source /home/piyush/pecka_ws/install/setup.bash
+source install/setup.bash
 ros2 launch pecka_tvmc pecka_tvmc.launch.py imu_timeout_sec:=3600.0
 ```
-In a second terminal:
+In a second terminal (from your AUV workspace root):
 ```bash
-source /home/piyush/pecka_ws/install/setup.bash
+source install/setup.bash
 ros2 run pecka_tvmc interface.py
 ```
 Optional third terminal to watch exact PWM values:
@@ -111,10 +110,24 @@ Test each DoF key (`w/s` Surge, `v/b` Sway, `a/d` Yaw, `z/x` Heave, `q/e` Roll, 
 - `+yaw` (`d`): horizontal thrusters produce pure yaw torque with **no surge/sway**.
 - `+heave` (`z`), `+roll` (`q`), `+pitch` (`u`): vertical thrusters push in the expected vehicle-frame directions.
 
-### 2.2 Verify IMU Mounting & Sign Alignment (Before Closing Any PID Loop)
-Launch the full stack **with watchdogs active** and your IMU driver running:
+### 2.2 Start & Test the Xsens MTi-610 Driver, Then Verify Sign Alignment
+`pecka_tvmc.launch.py` does **not** launch the Xsens IMU driver; start `ros2_xsens_mti_driver` in its own terminal from `xsens_ws`:
 ```bash
-source /home/piyush/pecka_ws/install/setup.bash
+source install/setup.bash
+ros2 launch ros2_xsens_mti_driver xsens_mti_node.launch.py
+```
+Test that the IMU is detected and streaming before starting the controller:
+```bash
+ros2 topic hz /imu/data
+ros2 topic echo --once /imu/data
+# Optional 3D RViz orientation test:
+# ros2 launch ros2_xsens_mti_driver display.launch.py
+```
+*(Config lives in `src/ros2_xsens_mti_driver/param/xsens_mti_node.yaml` inside `xsens_ws` with `scan_for_devices: true`; if the IMU is not found, check USB permissions/`dialout` group or set `port` and `baudrate` explicitly.)*
+
+Now launch the full `pecka_tvmc` stack **with watchdogs active** from your AUV workspace root:
+```bash
+source install/setup.bash
 ros2 launch pecka_tvmc pecka_tvmc.launch.py
 ```
 Inspect the processed Euler angles (`BEST_EFFORT` QoS):
@@ -146,9 +159,9 @@ ros2 topic echo --qos-reliability best_effort /pecka_tvmc/sensor_data
 > **Note**: `Surge` and `Sway` have no underwater position feedback (`SensorData` carries `depth`, `roll`, `pitch`, `yaw` only) and are locked to `OPEN_LOOP` in `pid_tuner.py` and `interface.py`.
 
 ### 3.2 Tuning Workflow (In Water, Tethered)
-Start the stack and open `pid_tuner.py`:
+Start the stack and open `pid_tuner.py` from your AUV workspace root:
 ```bash
-source /home/piyush/pecka_ws/install/setup.bash
+source install/setup.bash
 ros2 run pecka_tvmc pid_tuner.py
 ```
 
@@ -172,9 +185,8 @@ Tune **one DoF at a time** (keep all other DoFs in `OPEN_LOOP` first):
   ```bash
   ros2 param dump /motion_controller
   ```
-- Copy the final gains into `/home/piyush/pecka_ws/src/pecka_tvmc/config/pid_params.yaml` (preserving `derivative_n`), then rebuild:
+- Copy the final gains into `src/pecka_tvmc/config/pid_params.yaml` (preserving `derivative_n`), then rebuild from your AUV workspace root:
   ```bash
-  cd /home/piyush/pecka_ws
   source /opt/ros/humble/setup.bash
   colcon build --packages-select pecka_tvmc
   ```
@@ -185,7 +197,8 @@ Tune **one DoF at a time** (keep all other DoFs in `OPEN_LOOP` first):
 
 | Symptom | Likely Cause / Fix |
 |---|---|
-| `ros2 topic echo /pecka_tvmc/sensor_data` prints nothing | Topic uses `BEST_EFFORT`; pass `--qos-reliability best_effort` |
+| `ros2 topic echo /pecka_tvmc/sensor_data` prints nothing | Topic uses `BEST_EFFORT`; pass `--qos-reliability best_effort` (and verify `ros2_xsens_mti_driver` is running on `/imu/data`) |
+| No `/imu/data` messages or `[WDG] IMU stale` on startup | Start `ros2 launch ros2_xsens_mti_driver xsens_mti_node.launch.py` from `xsens_ws`, verify USB/`dialout` access, or check `imu_topic` |
 | Thrusters stay at `1500` when testing `interface.py` | IMU not running and `imu_timeout_sec` not `>= 3600.0`; launch with `imu_timeout_sec:=3600.0` for dry bench tests |
 | `HEAVE` depth PID keeps snapping toward `0.0` | Ensure `feed_heave_from_sensor_data` is `false` (default) when depth comes from `pecka_tvmc/control/current_point` |
 | Vehicle spins away instead of holding angle | Sign mismatch between IMU angle and `thrustVectors` for that DoF — flip the row sign in `config/config.json` |
