@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -82,10 +83,14 @@ class MotionControllerNode : public rclcpp::Node {
   void computeAndPublish();
   void enterSafeState(const char* reason);
   void setControlMode(uint8_t dof, uint8_t mode);
+  void createControlTimer(double hz);
+  [[nodiscard]] bool imuWatchdogDisabled() const noexcept;
+  [[nodiscard]] bool spWatchdogDisabled() const noexcept;
 
   ThrusterConfig config_;
   std::string    config_path_;
 
+  mutable std::mutex                   state_mtx_;
   std::array<PidController, DOF_COUNT> pids_;
   std::array<uint8_t, DOF_COUNT>       modes_;       // 0=closed, 1=open
   std::array<float,   DOF_COUNT>       dof_thrust_;
@@ -93,11 +98,12 @@ class MotionControllerNode : public rclcpp::Node {
 
   std::atomic<bool> imu_ok_{false};
   std::atomic<bool> sp_ok_{false};
-  std::atomic<bool> safe_{false};
+  std::atomic<bool> safe_{true};
   rclcpp::Time      last_imu_t_;
   rclcpp::Time      last_sp_t_;
   double            imu_timeout_s_{0.5};
   double            sp_timeout_s_{2.0};
+  bool              feed_heave_from_sd_{false};
 
   // QoS
   rclcpp::QoS sensor_qos_{rclcpp::QoS(10)
@@ -134,4 +140,4 @@ class MotionControllerNode : public rclcpp::Node {
       "surge", "sway", "heave", "roll", "pitch", "yaw"};
 };
 
-}
+}  // namespace pecka_tvmc

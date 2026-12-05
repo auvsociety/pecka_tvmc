@@ -1,5 +1,6 @@
 #include "pecka_tvmc/imu_bridge_node.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 
@@ -16,26 +17,30 @@ ImuBridgeNode::ImuBridgeNode(const rclcpp::NodeOptions& opts)
 {
   RCLCPP_INFO(get_logger(), "ImuBridgeNode starting…");
 
-  declare_parameter("imu_frame_id",  "imu_link");
-  declare_parameter("base_frame_id", "base_link");
-  declare_parameter("imu_topic",     "/imu/data");
-  declare_parameter("imu_x",    0.0);
-  declare_parameter("imu_y",    0.0);
-  declare_parameter("imu_z",    0.0);
-  declare_parameter("imu_roll",  0.0);
-  declare_parameter("imu_pitch", 0.0);
-  declare_parameter("imu_yaw",   0.0);
+  declare_parameter("imu_frame_id",    "imu_link");
+  declare_parameter("base_frame_id",   "base_link");
+  declare_parameter("odom_frame_id",   "odom");
+  declare_parameter("imu_topic",       "/imu/data");
+  declare_parameter("imu_x",           0.0);
+  declare_parameter("imu_y",           0.0);
+  declare_parameter("imu_z",           0.0);
+  declare_parameter("imu_roll",        0.0);
+  declare_parameter("imu_pitch",       0.0);
+  declare_parameter("imu_yaw",         0.0);
   declare_parameter("auto_feed_current_point", true);
+  declare_parameter("publish_odom_tf", true);
 
-  imu_frame_  = get_parameter("imu_frame_id").as_string();
-  base_frame_ = get_parameter("base_frame_id").as_string();
-  imu_x_      = get_parameter("imu_x").as_double();
-  imu_y_      = get_parameter("imu_y").as_double();
-  imu_z_      = get_parameter("imu_z").as_double();
-  imu_roll_   = get_parameter("imu_roll").as_double();
-  imu_pitch_  = get_parameter("imu_pitch").as_double();
-  imu_yaw_    = get_parameter("imu_yaw").as_double();
-  auto_feed_  = get_parameter("auto_feed_current_point").as_bool();
+  imu_frame_       = get_parameter("imu_frame_id").as_string();
+  base_frame_      = get_parameter("base_frame_id").as_string();
+  odom_frame_      = get_parameter("odom_frame_id").as_string();
+  imu_x_           = get_parameter("imu_x").as_double();
+  imu_y_           = get_parameter("imu_y").as_double();
+  imu_z_           = get_parameter("imu_z").as_double();
+  imu_roll_        = get_parameter("imu_roll").as_double();
+  imu_pitch_       = get_parameter("imu_pitch").as_double();
+  imu_yaw_         = get_parameter("imu_yaw").as_double();
+  auto_feed_       = get_parameter("auto_feed_current_point").as_bool();
+  publish_odom_tf_ = get_parameter("publish_odom_tf").as_bool();
 
   tf_dyn_    = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
   tf_static_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
@@ -43,8 +48,13 @@ ImuBridgeNode::ImuBridgeNode(const rclcpp::NodeOptions& opts)
   const std::string imu_topic = get_parameter("imu_topic").as_string();
 
   sub_depth_ = create_subscription<std_msgs::msg::Float32>(
-    "/sensors/depth", sensor_qos_,
-    [this](std_msgs::msg::Float32::SharedPtr m){ last_depth_ = m->data; });
+      "/sensors/depth", sensor_qos_,
+      [this](std_msgs::msg::Float32::SharedPtr m){
+        if (std::isfinite(m->data)) {
+          last_depth_.store(m->data, std::memory_order_relaxed);
+          has_depth_.store(true, std::memory_order_relaxed);
+        }
+      });
 
   sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(
       imu_topic, sensor_qos_,
@@ -61,19 +71,33 @@ ImuBridgeNode::ImuBridgeNode(const rclcpp::NodeOptions& opts)
 
 // ── imuCb
 void ImuBridgeNode::imuCb(sensor_msgs::msg::Imu::SharedPtr msg) {
+  // Compose mounting offset in quaternion space so arbitrary 3D IMU orientations
+  // (e.g., 90/180 deg pitch/roll mounts) transform correctly into base_link.
+  tf2::Quaternion q_imu(
+      msg->orientation.x, msg->orientation.y,
+      msg->orientation.z, msg->orientation.w);
+  if (q_imu.length2() < 1e-12) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+        "Received zero-norm IMU quaternion, ignoring sample");
+    return;
+  }
+  q_imu.normalize();
+
+  constexpr double D2R = std::numbers::pi / 180.0;
+  tf2::Quaternion q_mount;
+  q_mount.setRPY(imu_roll_ * D2R, imu_pitch_ * D2R, imu_yaw_ * D2R);
+  const tf2::Quaternion q_body = (q_imu * q_mount.inverse()).normalized();
+
   float roll, pitch, yaw;
   quaternionToEulerDeg(
-      msg->orientation.w, msg->orientation.x,
-      msg->orientation.y, msg->orientation.z,
+      q_body.w(), q_body.x(), q_body.y(), q_body.z(),
       roll, pitch, yaw);
 
-  // Apply mounting rotation offsets (degrees)
-  roll  += static_cast<float>(imu_roll_);
-  pitch += static_cast<float>(imu_pitch_);
-  yaw   += static_cast<float>(imu_yaw_);
+  roll  = wrapDeg180(roll);
+  pitch = wrapDeg180(pitch);
+  yaw   = wrapDeg180(yaw);
 
-  // Wrap yaw to (−180, +180]
-  yaw = std::fmod(yaw + 180.0f, 360.0f) - 180.0f;
+  const float depth = last_depth_.load(std::memory_order_relaxed);
 
   // Publish SensorData
   pecka_tvmc::msg::SensorData sd;
@@ -81,11 +105,11 @@ void ImuBridgeNode::imuCb(sensor_msgs::msg::Imu::SharedPtr msg) {
   sd.yaw        = yaw;
   sd.pitch      = pitch;
   sd.roll       = roll;
-  sd.depth      = last_depth_;
+  sd.depth      = depth;
   sd.depth_rate = 0.0f;
   pub_sd_->publish(sd);
 
-  // Auto-feed angular current_point to MotionControllerNode PIDs
+  // Auto-feed angular (and depth when available) current_point to MotionControllerNode PIDs
   if (auto_feed_) {
     auto send = [&](uint8_t dof, float val) {
       pecka_tvmc::msg::CurrentPoint cp;
@@ -96,18 +120,26 @@ void ImuBridgeNode::imuCb(sensor_msgs::msg::Imu::SharedPtr msg) {
     send(pecka_tvmc::msg::DoF::ROLL,  roll);
     send(pecka_tvmc::msg::DoF::PITCH, pitch);
     send(pecka_tvmc::msg::DoF::YAW,   yaw);
+    if (has_depth_.load(std::memory_order_relaxed)) {
+      send(pecka_tvmc::msg::DoF::HEAVE, depth);
+    }
   }
 
-  // Dynamic TF: shows current vehicle orientation in RViz
-  geometry_msgs::msg::TransformStamped tf;
-  tf.header.stamp    = msg->header.stamp;
-  tf.header.frame_id = base_frame_;
-  tf.child_frame_id  = imu_frame_;
-  tf.transform.translation.x = imu_x_;
-  tf.transform.translation.y = imu_y_;
-  tf.transform.translation.z = imu_z_;
-  tf.transform.rotation      = msg->orientation;
-  tf_dyn_->sendTransform(tf);
+  // Dynamic TF: odom -> base_link orientation (never collides with static base_link -> imu_link)
+  if (publish_odom_tf_) {
+    geometry_msgs::msg::TransformStamped tf;
+    tf.header.stamp    = msg->header.stamp;
+    tf.header.frame_id = odom_frame_;
+    tf.child_frame_id  = base_frame_;
+    tf.transform.translation.x = 0.0;
+    tf.transform.translation.y = 0.0;
+    tf.transform.translation.z = 0.0;
+    tf.transform.rotation.x = q_body.x();
+    tf.transform.rotation.y = q_body.y();
+    tf.transform.rotation.z = q_body.z();
+    tf.transform.rotation.w = q_body.w();
+    tf_dyn_->sendTransform(tf);
+  }
 }
 
 // ── broadcastStaticTf
@@ -137,8 +169,15 @@ void ImuBridgeNode::broadcastStaticTf() {
       imu_x_, imu_y_, imu_z_, imu_roll_, imu_pitch_, imu_yaw_);
 }
 
+float ImuBridgeNode::wrapDeg180(float deg) noexcept {
+  float v = std::fmod(deg, 360.0f);
+  if (v > 180.0f)   v -= 360.0f;
+  if (v <= -180.0f) v += 360.0f;
+  return v;
+}
+
 // ── quaternionToEulerDeg
-// ZYX (aerospace) intrinsic rotation → Roll, Pitch, Yaw in degrees, NED.
+// ZYX intrinsic rotation → Roll, Pitch, Yaw in degrees.
 void ImuBridgeNode::quaternionToEulerDeg(
     double qw, double qx, double qy, double qz,
     float& roll_deg, float& pitch_deg, float& yaw_deg) noexcept
@@ -158,7 +197,7 @@ void ImuBridgeNode::quaternionToEulerDeg(
       std::atan2(2.0*(qw*qz + qx*qy), 1.0 - 2.0*(qy*qy + qz*qz)) * R2D);
 }
 
-}
+}  // namespace pecka_tvmc
 
 #include "rclcpp_components/register_node_macro.hpp"
 RCLCPP_COMPONENTS_REGISTER_NODE(pecka_tvmc::ImuBridgeNode)

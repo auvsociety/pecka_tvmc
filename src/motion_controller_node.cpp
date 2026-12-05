@@ -1,5 +1,9 @@
 #include "pecka_tvmc/motion_controller_node.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 
@@ -20,13 +24,15 @@ MotionControllerNode::MotionControllerNode(const rclcpp::NodeOptions& opts)
   setupServices();
   setupTimers();
   last_imu_t_ = last_sp_t_ = now();
-  RCLCPP_INFO(get_logger(), "MotionControllerNode ready — %d thrusters",
+  RCLCPP_INFO(get_logger(), "MotionControllerNode ready — %d thrusters (safe until IMU & setpoint)",
               config_.spec.number_of_thrusters);
 }
 
 MotionControllerNode::~MotionControllerNode() {
   RCLCPP_INFO(get_logger(), "MotionControllerNode shutting down");
-  enterSafeState("node shutdown");
+  if (rclcpp::ok()) {
+    enterSafeState("node shutdown");
+  }
 }
 
 // ── declareParameters
@@ -43,9 +49,11 @@ void MotionControllerNode::declareParameters() {
       pkg_share + "/config/config.json",
       desc("Thruster config JSON path", true));
   declare_parameter("control_loop_hz",    100.0, desc("Control loop Hz"));
-  declare_parameter("imu_timeout_sec",      0.5, desc("IMU watchdog timeout s"));
-  declare_parameter("setpoint_timeout_sec", 2.0, desc("Setpoint watchdog timeout s"));
-  declare_parameter("imu_topic", "/imu/data", desc("Xsens IMU topic"));
+  declare_parameter("imu_timeout_sec",      0.5, desc("IMU watchdog timeout s (>=3600 or <=0 disables)"));
+  declare_parameter("setpoint_timeout_sec", 2.0, desc("Setpoint watchdog timeout s (>=3600 or <=0 disables)"));
+  declare_parameter("imu_topic", "/imu/data", desc("Xsens IMU topic", true));
+  declare_parameter("feed_heave_from_sensor_data", false,
+      desc("Feed HEAVE PID from /pecka_tvmc/sensor_data depth field"));
 
   for (const char* n : kDofNames) {
     const std::string pfx = std::string("pid.") + n;
@@ -68,9 +76,10 @@ void MotionControllerNode::declareParameters() {
 
 // ── loadConfig
 void MotionControllerNode::loadConfig() {
-  config_path_ = get_parameter("config_path").as_string();
-  imu_timeout_s_ = get_parameter("imu_timeout_sec").as_double();
-  sp_timeout_s_  = get_parameter("setpoint_timeout_sec").as_double();
+  config_path_         = get_parameter("config_path").as_string();
+  imu_timeout_s_       = get_parameter("imu_timeout_sec").as_double();
+  sp_timeout_s_        = get_parameter("setpoint_timeout_sec").as_double();
+  feed_heave_from_sd_  = get_parameter("feed_heave_from_sensor_data").as_bool();
   try {
     config_ = loadThrusterConfig(config_path_);
   } catch (const std::exception& e) {
@@ -81,8 +90,9 @@ void MotionControllerNode::loadConfig() {
 
 // ── initControllers
 void MotionControllerNode::initControllers() {
+  std::lock_guard<std::mutex> lk(state_mtx_);
   for (uint8_t d = 0; d < DOF_COUNT; ++d) {
-    modes_[d]     = pecka_tvmc::msg::ControlMode::OPEN_LOOP;
+    modes_[d]      = pecka_tvmc::msg::ControlMode::OPEN_LOOP;
     dof_thrust_[d] = 0.0f;
     applyParamsToPid(d);
   }
@@ -142,9 +152,9 @@ void MotionControllerNode::setupPublishers() {
   // Diagnostic stamped thrust vector
   pub_tv_  = create_publisher<pecka_tvmc::msg::ThrustVector>(
       "pecka_tvmc/thrust", sensor_qos_);
-  // Raw Float32MultiArray for PwmBridgeNode
+  // Raw Float32MultiArray for PwmBridgeNode — RELIABLE so safe-state zeros never drop
   pub_raw_ = create_publisher<std_msgs::msg::Float32MultiArray>(
-      "pecka_tvmc/thrust_raw", sensor_qos_);
+      "pecka_tvmc/thrust_raw", cmd_qos_);
 }
 
 // ── setupServices
@@ -163,14 +173,31 @@ void MotionControllerNode::setupServices() {
 }
 
 // ── setupTimers
-void MotionControllerNode::setupTimers() {
-  const double hz = get_parameter("control_loop_hz").as_double();
+void MotionControllerNode::createControlTimer(double hz) {
+  if (!std::isfinite(hz) || hz <= 0.0) {
+    throw std::invalid_argument("control_loop_hz must be > 0");
+  }
   const auto ctrl_period = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::duration<double>(1.0 / hz));
+  timer_ctrl_ = rclcpp::create_timer(
+      this, get_clock(), ctrl_period, [this]{ controlLoopCb(); });
+}
 
-  timer_ctrl_    = create_wall_timer(ctrl_period, [this]{ controlLoopCb(); });
-  timer_imu_wdg_ = create_wall_timer(100ms,  [this]{ imuWatchdogCb(); });
-  timer_sp_wdg_  = create_wall_timer(500ms,  [this]{ setpointWatchdogCb(); });
+void MotionControllerNode::setupTimers() {
+  const double hz = get_parameter("control_loop_hz").as_double();
+  createControlTimer(hz);
+  timer_imu_wdg_ = rclcpp::create_timer(
+      this, get_clock(), 100ms, [this]{ imuWatchdogCb(); });
+  timer_sp_wdg_  = rclcpp::create_timer(
+      this, get_clock(), 500ms, [this]{ setpointWatchdogCb(); });
+}
+
+bool MotionControllerNode::imuWatchdogDisabled() const noexcept {
+  return imu_timeout_s_ <= 0.0 || imu_timeout_s_ >= 3600.0;
+}
+
+bool MotionControllerNode::spWatchdogDisabled() const noexcept {
+  return sp_timeout_s_ <= 0.0 || sp_timeout_s_ >= 3600.0;
 }
 
 // ── controlLoopCb
@@ -181,27 +208,52 @@ void MotionControllerNode::controlLoopCb() {
 
 // ── Watchdogs
 void MotionControllerNode::imuWatchdogCb() {
-  const double age = (now() - last_imu_t_).nanoseconds() * 1e-9;
-  if (age > imu_timeout_s_ && imu_ok_.exchange(false)) {
-    RCLCPP_WARN(get_logger(), "[WDG] IMU stale (%.2f s) — safe state", age);
-    enterSafeState("IMU timeout");
+  double age = 0.0;
+  bool disabled = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    disabled = imuWatchdogDisabled();
+    age = (now() - last_imu_t_).nanoseconds() * 1e-9;
+  }
+  if (!disabled && age > imu_timeout_s_) {
+    imu_ok_.store(false);
+    if (!safe_.load()) {
+      RCLCPP_WARN(get_logger(), "[WDG] IMU stale (%.2f s) — safe state", age);
+      enterSafeState("IMU timeout");
+    }
   }
 }
 
 void MotionControllerNode::setpointWatchdogCb() {
-  const double age = (now() - last_sp_t_).nanoseconds() * 1e-9;
-  if (age > sp_timeout_s_ && sp_ok_.exchange(false)) {
-    RCLCPP_WARN(get_logger(), "[WDG] Setpoint stale (%.2f s) — safe state", age);
-    enterSafeState("setpoint timeout");
+  double age = 0.0;
+  bool disabled = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    disabled = spWatchdogDisabled();
+    age = (now() - last_sp_t_).nanoseconds() * 1e-9;
+  }
+  if (!disabled && age > sp_timeout_s_) {
+    sp_ok_.store(false);
+    if (!safe_.load()) {
+      RCLCPP_WARN(get_logger(), "[WDG] Setpoint stale (%.2f s) — safe state", age);
+      enterSafeState("setpoint timeout");
+    }
   }
 }
 
 // ── imuCb
 void MotionControllerNode::imuCb(sensor_msgs::msg::Imu::SharedPtr /*msg*/) {
-  last_imu_t_ = now();
-  if (!imu_ok_.exchange(true) && sp_ok_.load()) {
+  bool sp_ready = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    last_imu_t_ = now();
+    sp_ready = sp_ok_.load() || spWatchdogDisabled();
+  }
+  const bool was_ok = imu_ok_.exchange(true);
+  if (safe_.load() && sp_ready) {
     safe_.store(false);
-    RCLCPP_INFO(get_logger(), "[WDG] IMU recovered");
+    RCLCPP_INFO(get_logger(), "[WDG] IMU %s — control active",
+                was_ok ? "healthy" : "recovered");
   }
 }
 
@@ -209,12 +261,19 @@ void MotionControllerNode::imuCb(sensor_msgs::msg::Imu::SharedPtr /*msg*/) {
 void MotionControllerNode::sensorDataCb(
     pecka_tvmc::msg::SensorData::SharedPtr msg)
 {
+  std::lock_guard<std::mutex> lk(state_mtx_);
   last_imu_t_ = now();
   imu_ok_.store(true);
-  if (safe_.load()) return;
+  if (safe_.load()) {
+    if (sp_ok_.load() || spWatchdogDisabled()) {
+      safe_.store(false);
+      RCLCPP_INFO(get_logger(), "[WDG] SensorData recovered — control active");
+    } else {
+      return;
+    }
+  }
 
   struct { uint8_t dof; float val; } feeds[] = {
-      {HEAVE, msg->depth},
       {ROLL,  msg->roll},
       {PITCH, msg->pitch},
       {YAW,   msg->yaw},
@@ -223,49 +282,61 @@ void MotionControllerNode::sensorDataCb(
     if (modes_[f.dof] == pecka_tvmc::msg::ControlMode::CLOSED_LOOP)
       pids_[f.dof].setCurrent(f.val);
   }
+  if (feed_heave_from_sd_ &&
+      modes_[HEAVE] == pecka_tvmc::msg::ControlMode::CLOSED_LOOP) {
+    pids_[HEAVE].setCurrent(msg->depth);
+  }
 }
 
 // ── computeAndPublish
 void MotionControllerNode::computeAndPublish() {
-  // Update closed-loop PID outputs
-  for (uint8_t d = 0; d < DOF_COUNT; ++d) {
-    if (modes_[d] == pecka_tvmc::msg::ControlMode::CLOSED_LOOP)
-      dof_thrust_[d] = pids_[d].update();
-  }
-
-  // Thruster allocation: sum DoF contributions
-  const std::array<const std::vector<float>*, DOF_COUNT> maps{
-      &config_.vectors.surge, &config_.vectors.sway,  &config_.vectors.heave,
-      &config_.vectors.roll,  &config_.vectors.pitch, &config_.vectors.yaw};
-
-  const size_t n = thr_thrust_.size();
-  for (size_t i = 0; i < n; ++i) {
-    float t = 0.0f;
-    for (uint8_t d = 0; d < DOF_COUNT; ++d)
-      t += dof_thrust_[d] * (*maps[d])[i];
-    thr_thrust_[i] = t;
-  }
-
-  // [FIX-2] Uniform vector normalisation — preserves heading when saturated
-  float max_abs = config_.spec.max_thrust;
-  for (float v : thr_thrust_) max_abs = std::max(max_abs, std::abs(v));
-  if (max_abs > config_.spec.max_thrust) {
-    const float scale = config_.spec.max_thrust / max_abs;
-    for (float& v : thr_thrust_) v *= scale;
-  }
-
+  std::vector<float> out_thrust;
   const auto stamp = now();
+  const double now_sec = stamp.seconds();
+
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    // Update closed-loop PID outputs (only when not in safe state)
+    if (!safe_.load()) {
+      for (uint8_t d = 0; d < DOF_COUNT; ++d) {
+        if (modes_[d] == pecka_tvmc::msg::ControlMode::CLOSED_LOOP)
+          dof_thrust_[d] = pids_[d].update(now_sec);
+      }
+    }
+
+    // Thruster allocation: sum DoF contributions
+    const std::array<const std::vector<float>*, DOF_COUNT> maps{
+        &config_.vectors.surge, &config_.vectors.sway,  &config_.vectors.heave,
+        &config_.vectors.roll,  &config_.vectors.pitch, &config_.vectors.yaw};
+
+    const size_t n = thr_thrust_.size();
+    for (size_t i = 0; i < n; ++i) {
+      float t = 0.0f;
+      for (uint8_t d = 0; d < DOF_COUNT; ++d)
+        t += dof_thrust_[d] * (*maps[d])[i];
+      thr_thrust_[i] = t;
+    }
+
+    // [FIX-2] Uniform vector normalisation — preserves heading when saturated
+    float max_abs = config_.spec.max_thrust;
+    for (float v : thr_thrust_) max_abs = std::max(max_abs, std::abs(v));
+    if (max_abs > config_.spec.max_thrust) {
+      const float scale = config_.spec.max_thrust / max_abs;
+      for (float& v : thr_thrust_) v *= scale;
+    }
+    out_thrust = thr_thrust_;
+  }
 
   // Stamped diagnostic
   pecka_tvmc::msg::ThrustVector tv;
   tv.header.stamp    = stamp;
   tv.header.frame_id = "base_link";
-  tv.thrust          = thr_thrust_;
+  tv.thrust          = out_thrust;
   pub_tv_->publish(tv);
 
   // Raw array → PwmBridgeNode
   std_msgs::msg::Float32MultiArray raw;
-  raw.data = thr_thrust_;
+  raw.data = std::move(out_thrust);
   pub_raw_->publish(raw);
 }
 
@@ -273,9 +344,12 @@ void MotionControllerNode::computeAndPublish() {
 void MotionControllerNode::enterSafeState(const char* reason) {
   RCLCPP_WARN(get_logger(), "SAFE STATE: %s", reason);
   safe_.store(true);
-  for (uint8_t d = 0; d < DOF_COUNT; ++d) dof_thrust_[d] = 0.0f;
-  std::fill(thr_thrust_.begin(), thr_thrust_.end(), 0.0f);
-  for (auto& p : pids_) p.reset();
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    for (uint8_t d = 0; d < DOF_COUNT; ++d) dof_thrust_[d] = 0.0f;
+    std::fill(thr_thrust_.begin(), thr_thrust_.end(), 0.0f);
+    for (auto& p : pids_) p.reset();
+  }
   computeAndPublish();   // push zeros immediately
 }
 
@@ -294,7 +368,12 @@ void MotionControllerNode::commandCb(pecka_tvmc::msg::Command::SharedPtr msg) {
     case pecka_tvmc::msg::Command::REFRESH:
       computeAndPublish(); break;
     case pecka_tvmc::msg::Command::RESET_THRUSTERS:
-      for (uint8_t d = 0; d < DOF_COUNT; ++d) dof_thrust_[d] = 0.0f;
+      {
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        for (uint8_t d = 0; d < DOF_COUNT; ++d) {
+          setControlMode(d, pecka_tvmc::msg::ControlMode::OPEN_LOOP);
+        }
+      }
       computeAndPublish(); break;
     case pecka_tvmc::msg::Command::SHUT_DOWN:
       enterSafeState("SHUT_DOWN command"); break;
@@ -305,35 +384,49 @@ void MotionControllerNode::commandCb(pecka_tvmc::msg::Command::SharedPtr msg) {
 
 void MotionControllerNode::controlModeCb(pecka_tvmc::msg::ControlMode::SharedPtr msg) {
   if (msg->dof >= DOF_COUNT) { RCLCPP_ERROR(get_logger(), "Bad DoF %d", msg->dof); return; }
+  std::lock_guard<std::mutex> lk(state_mtx_);
   setControlMode(msg->dof, msg->mode);
 }
 
 void MotionControllerNode::currentPointCb(pecka_tvmc::msg::CurrentPoint::SharedPtr msg) {
-  if (msg->dof >= DOF_COUNT) return;
+  if (msg->dof >= DOF_COUNT || !std::isfinite(msg->current)) return;
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  if (safe_.load()) return;
   pids_[msg->dof].setCurrent(msg->current);
 }
 
 void MotionControllerNode::targetPointCb(pecka_tvmc::msg::TargetPoint::SharedPtr msg) {
-  if (msg->dof >= DOF_COUNT) return;
-  pids_[msg->dof].setTarget(msg->target);
-  last_sp_t_ = now();
-  if (!sp_ok_.exchange(true) && imu_ok_.load()) {
+  if (msg->dof >= DOF_COUNT || !std::isfinite(msg->target)) return;
+  bool imu_ready = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    pids_[msg->dof].setTarget(msg->target);
+    last_sp_t_ = now();
+    imu_ready = imu_ok_.load() || imuWatchdogDisabled();
+  }
+  const bool was_ok = sp_ok_.exchange(true);
+  if (safe_.load() && imu_ready) {
     safe_.store(false);
-    RCLCPP_INFO(get_logger(), "[WDG] Setpoint recovered");
+    RCLCPP_INFO(get_logger(), "[WDG] Setpoint %s — control active",
+                was_ok ? "received" : "recovered");
   }
 }
 
 void MotionControllerNode::thrustCb(pecka_tvmc::msg::Thrust::SharedPtr msg) {
-  if (msg->dof >= DOF_COUNT) return;
-  if (modes_[msg->dof] != pecka_tvmc::msg::ControlMode::OPEN_LOOP) {
-    RCLCPP_ERROR(get_logger(), "[DoF %d] Closed-loop active, cannot set thrust", msg->dof);
-    return;
+  if (msg->dof >= DOF_COUNT || !std::isfinite(msg->thrust)) return;
+  bool imu_ready = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (modes_[msg->dof] != pecka_tvmc::msg::ControlMode::OPEN_LOOP) {
+      RCLCPP_ERROR(get_logger(), "[DoF %d] Closed-loop active, cannot set thrust", msg->dof);
+      return;
+    }
+    dof_thrust_[msg->dof] = msg->thrust;
+    last_sp_t_ = now();
+    sp_ok_.store(true);
+    imu_ready = imu_ok_.load() || imuWatchdogDisabled();
   }
-  dof_thrust_[msg->dof] = msg->thrust;
-  last_sp_t_ = now();
-  sp_ok_.store(true);
-  // Clear safe state if IMU is healthy or IMU watchdog is effectively disabled (testing)
-  if (safe_.load() && (imu_ok_.load() || imu_timeout_s_ > 9999.0)) {
+  if (safe_.load() && imu_ready) {
     safe_.store(false);
     RCLCPP_INFO(get_logger(), "[WDG] Manual thrust received — safe state cleared");
   }
@@ -341,7 +434,8 @@ void MotionControllerNode::thrustCb(pecka_tvmc::msg::Thrust::SharedPtr msg) {
 
 void MotionControllerNode::pidConstantsCb(pecka_tvmc::msg::PidConstants::SharedPtr msg) {
   if (msg->dof >= DOF_COUNT) return;
-  PidController::Gains g;
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  PidController::Gains g = pids_[msg->dof].gains();  // preserve derivative_n
   g.kp = msg->kp; g.ki = msg->ki; g.kd = msg->kd;
   g.ko = msg->ko; g.acceptable_error = msg->acceptable_error;
   pids_[msg->dof].setGains(g);
@@ -349,6 +443,7 @@ void MotionControllerNode::pidConstantsCb(pecka_tvmc::msg::PidConstants::SharedP
 
 void MotionControllerNode::pidLimitsCb(pecka_tvmc::msg::PidLimits::SharedPtr msg) {
   if (msg->dof >= DOF_COUNT) return;
+  std::lock_guard<std::mutex> lk(state_mtx_);
   PidController::Limits l;
   l.output_min = msg->output_min; l.output_max = msg->output_max;
   l.integral_min = msg->integral_min; l.integral_max = msg->integral_max;
@@ -360,6 +455,7 @@ void MotionControllerNode::handleSetControlMode(
     pecka_tvmc::srv::SetControlMode::Request::SharedPtr req,
     pecka_tvmc::srv::SetControlMode::Response::SharedPtr resp)
 {
+  std::lock_guard<std::mutex> lk(state_mtx_);
   if (req->apply_all) {
     for (uint8_t d = 0; d < DOF_COUNT; ++d) setControlMode(d, req->mode);
     resp->success = true; resp->message = "Applied to all DoFs";
@@ -376,32 +472,75 @@ void MotionControllerNode::handleGetPidConstants(
     pecka_tvmc::srv::GetPidConstants::Response::SharedPtr resp)
 {
   if (req->dof >= DOF_COUNT) { resp->success = false; return; }
-  const std::string pfx = std::string("pid.") + kDofNames[req->dof];
-  resp->kp               = static_cast<float>(get_parameter(pfx + ".kp").as_double());
-  resp->ki               = static_cast<float>(get_parameter(pfx + ".ki").as_double());
-  resp->kd               = static_cast<float>(get_parameter(pfx + ".kd").as_double());
-  resp->ko               = static_cast<float>(get_parameter(pfx + ".ko").as_double());
-  resp->acceptable_error = static_cast<float>(get_parameter(pfx + ".acceptable_error").as_double());
-  resp->output_min       = static_cast<float>(get_parameter(pfx + ".output_min").as_double());
-  resp->output_max       = static_cast<float>(get_parameter(pfx + ".output_max").as_double());
-  resp->integral_min     = static_cast<float>(get_parameter(pfx + ".integral_min").as_double());
-  resp->integral_max     = static_cast<float>(get_parameter(pfx + ".integral_max").as_double());
+  std::lock_guard<std::mutex> lk(state_mtx_);
+  const auto& g = pids_[req->dof].gains();
+  const auto& l = pids_[req->dof].limits();
+  resp->kp               = g.kp;
+  resp->ki               = g.ki;
+  resp->kd               = g.kd;
+  resp->ko               = g.ko;
+  resp->acceptable_error = g.acceptable_error;
+  resp->output_min       = l.output_min;
+  resp->output_max       = l.output_max;
+  resp->integral_min     = l.integral_min;
+  resp->integral_max     = l.integral_max;
   resp->success          = true;
 }
 
 // ── Parameter live-update
 rcl_interfaces::msg::SetParametersResult
 MotionControllerNode::onParamChange(const std::vector<rclcpp::Parameter>& params) {
+  rcl_interfaces::msg::SetParametersResult r;
+  r.successful = true;
+
+  std::lock_guard<std::mutex> lk(state_mtx_);
   for (const auto& p : params) {
+    const auto& name = p.get_name();
+    if (name == "imu_timeout_sec") {
+      imu_timeout_s_ = p.as_double();
+      continue;
+    }
+    if (name == "setpoint_timeout_sec") {
+      sp_timeout_s_ = p.as_double();
+      continue;
+    }
+    if (name == "feed_heave_from_sensor_data") {
+      feed_heave_from_sd_ = p.as_bool();
+      continue;
+    }
+    if (name == "control_loop_hz") {
+      const double hz = p.as_double();
+      if (!std::isfinite(hz) || hz <= 0.0) {
+        r.successful = false;
+        r.reason = "control_loop_hz must be > 0";
+        return r;
+      }
+      createControlTimer(hz);
+      continue;
+    }
     for (uint8_t d = 0; d < DOF_COUNT; ++d) {
       const std::string pfx = std::string("pid.") + kDofNames[d] + ".";
-      if (p.get_name().compare(0, pfx.size(), pfx) == 0) {
-        applyParamsToPid(d); break;
+      if (name.compare(0, pfx.size(), pfx) == 0) {
+        PidController::Gains  g = pids_[d].gains();
+        PidController::Limits l = pids_[d].limits();
+        const std::string field = name.substr(pfx.size());
+        const float val = static_cast<float>(p.as_double());
+        if      (field == "kp")               g.kp = val;
+        else if (field == "ki")               g.ki = val;
+        else if (field == "kd")               g.kd = val;
+        else if (field == "ko")               g.ko = val;
+        else if (field == "acceptable_error") g.acceptable_error = val;
+        else if (field == "derivative_n")     g.derivative_n = val;
+        else if (field == "output_min")       l.output_min = val;
+        else if (field == "output_max")       l.output_max = val;
+        else if (field == "integral_min")     l.integral_min = val;
+        else if (field == "integral_max")     l.integral_max = val;
+        pids_[d].setGains(g);
+        pids_[d].setLimits(l);
+        break;
       }
     }
   }
-  rcl_interfaces::msg::SetParametersResult r;
-  r.successful = true;
   return r;
 }
 
@@ -425,7 +564,7 @@ void MotionControllerNode::applyParamsToPid(uint8_t dof) {
 }
 
 
-}
+}  // namespace pecka_tvmc
 
 #include "rclcpp_components/register_node_macro.hpp"
 RCLCPP_COMPONENTS_REGISTER_NODE(pecka_tvmc::MotionControllerNode)

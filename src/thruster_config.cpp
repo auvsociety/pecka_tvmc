@@ -85,18 +85,28 @@ ThrusterConfig loadThrusterConfig(const std::string& config_path) {
   // ── thrusterSpec
   const auto& spec = j.at("thrusterSpec");
   cfg.spec.number_of_thrusters = spec.at("noOfThrusters").get<int>();
+  if (cfg.spec.number_of_thrusters <= 0)
+    throw std::runtime_error("pecka_tvmc: noOfThrusters must be > 0");
   cfg.spec.min_thrust  = spec.at("minThrust").get<float>();
   cfg.spec.max_thrust  = spec.at("maxThrust").get<float>();
   cfg.spec.full_thrust = spec.at("fullThrust").get<float>();
+  if (cfg.spec.full_thrust <= 0.0f)
+    throw std::runtime_error("pecka_tvmc: fullThrust must be > 0");
+  if (cfg.spec.min_thrust >= cfg.spec.max_thrust)
+    throw std::runtime_error("pecka_tvmc: minThrust must be < maxThrust");
   cfg.spec.deadband_pwm = spec.value("deadbandPwm", 25.0f);
   for (auto& t : spec.at("thrustMaps"))
     cfg.spec.thruster_types.push_back(t.get<std::string>());
+  if (cfg.spec.thruster_types.size() != static_cast<size_t>(cfg.spec.number_of_thrusters))
+    throw std::runtime_error("pecka_tvmc: thrustMaps count must equal noOfThrusters");
 
   // ── global PWM parameters
   cfg.pwm_offset  = j.value("pwmOffset",  0);
   cfg.pwm_neutral = j.value("pwmNeutral", 1500);
   cfg.pwm_min     = j.value("pwmMin",     1100);
   cfg.pwm_max     = j.value("pwmMax",     1900);
+  if (!(cfg.pwm_min < cfg.pwm_neutral && cfg.pwm_neutral < cfg.pwm_max))
+    throw std::runtime_error("pecka_tvmc: expected pwmMin < pwmNeutral < pwmMax");
 
   // ── thrustVectors
   const auto& vecs = j.at("thrustVectors");
@@ -157,10 +167,15 @@ ThrusterConfig loadThrusterConfig(const std::string& config_path) {
     cfg.thrust_maps[key] = std::move(m);
   }
 
+  for (const auto& t : cfg.spec.thruster_types) {
+    if (cfg.thrust_maps.find(t) == cfg.thrust_maps.end())
+      throw std::runtime_error("pecka_tvmc: unknown thrustMap type '" + t + "'");
+  }
+
   RCLCPP_INFO(rclcpp::get_logger("thruster_config"),
               "Loaded: %d thrusters, %zu thrust maps",
               cfg.spec.number_of_thrusters, cfg.thrust_maps.size());
   return cfg;
 }
 
-} 
+}  // namespace pecka_tvmc

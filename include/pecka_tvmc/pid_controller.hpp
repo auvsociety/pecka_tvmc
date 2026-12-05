@@ -27,19 +27,33 @@ class PidController {
 
   PidController() { reset(); }
 
-  void setGains(const Gains& g)  { gains_  = g; reset(); }
-  void setLimits(const Limits& l){ limits_ = l; reset(); }
+  void setGains(const Gains& g, bool reset_state = false) {
+    gains_ = g;
+    if (reset_state) reset();
+  }
+  void setLimits(const Limits& l, bool reset_state = false) {
+    limits_ = l;
+    if (reset_state) reset();
+  }
   void setAngular(bool a)        { angular_ = a; }
   void setTarget(float t)        { target_ = t; }
   void setCurrent(float c)       { current_ = c; }
 
-  float update() {
-    using Clock = std::chrono::steady_clock;
-    const auto now = Clock::now();
-    const float dt = std::chrono::duration<float>(now - prev_time_).count();
-    prev_time_ = now;
+  float update(double now_sec) {
+    if (!has_time_) {
+      prev_time_sec_ = now_sec;
+      prev_current_  = current_;
+      has_time_      = true;
+      return output_;
+    }
 
-    if (dt <= 0.0f || dt > 1.0f) return output_;
+    const float dt = static_cast<float>(now_sec - prev_time_sec_);
+    prev_time_sec_ = now_sec;
+
+    if (!std::isfinite(dt) || dt <= 0.0f || dt > 1.0f) {
+      prev_current_ = current_;
+      return output_;
+    }
 
     float err = angular_
         ? shortestAngularPath(target_, current_)
@@ -65,7 +79,10 @@ class PidController {
     // where alpha = N*dt / (1 + N*dt)   (Tustin-equivalent first-order LP)
     const float N     = gains_.derivative_n;
     const float alpha = (N * dt) / (1.0f + N * dt);
-    const float dmeas = (current_ - prev_current_) / dt;
+    const float delta_meas = angular_
+        ? shortestAngularPath(current_, prev_current_)
+        : (current_ - prev_current_);
+    const float dmeas = delta_meas / dt;
     deriv_filtered_   = alpha * (-gains_.kd * dmeas)
                       + (1.0f - alpha) * deriv_filtered_;
     prev_current_     = current_;
@@ -74,6 +91,12 @@ class PidController {
     output_ = std::clamp(p + integral_ + deriv_filtered_ + gains_.ko,
                          limits_.output_min, limits_.output_max);
     return output_;
+  }
+
+  float update() {
+    const auto now = std::chrono::steady_clock::now();
+    const double now_sec = std::chrono::duration<double>(now.time_since_epoch()).count();
+    return update(now_sec);
   }
 
   // Convenience overloads (match original API)
@@ -85,16 +108,19 @@ class PidController {
     deriv_filtered_ = 0.0f;
     output_         = 0.0f;
     prev_current_   = current_;
-    prev_time_      = std::chrono::steady_clock::now();
+    has_time_       = false;
   }
 
-  [[nodiscard]] float output()   const { return output_; }
-  [[nodiscard]] float integral() const { return integral_; }
+  [[nodiscard]] const Gains&  gains()    const { return gains_; }
+  [[nodiscard]] const Limits& limits()   const { return limits_; }
+  [[nodiscard]] float         output()   const { return output_; }
+  [[nodiscard]] float         integral() const { return integral_; }
 
-  // ── Angular shortest path
+  // ── Angular shortest path in (-180, 180]
   static float shortestAngularPath(float target, float current) noexcept {
-    float v = std::fmod(target - current + 360.0f, 360.0f);
-    if (v > 180.0f) v -= 360.0f;
+    float v = std::fmod(target - current, 360.0f);
+    if (v > 180.0f)   v -= 360.0f;
+    if (v <= -180.0f) v += 360.0f;
     return v;
   }
 
@@ -110,7 +136,8 @@ class PidController {
   float output_{0.0f};
   bool  angular_{false};
 
-  std::chrono::steady_clock::time_point prev_time_{std::chrono::steady_clock::now()};
+  bool   has_time_{false};
+  double prev_time_sec_{0.0};
 };
 
 }

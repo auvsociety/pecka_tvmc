@@ -51,6 +51,9 @@ def generate_launch_description():
         DeclareLaunchArgument("use_composition",
             default_value="true",
             description="Run all nodes in one process (lower latency)"),
+        DeclareLaunchArgument("use_sim_time",
+            default_value="false",
+            description="Use /clock simulation time"),
         DeclareLaunchArgument("log_level",
             default_value="info",
             description="Log level: debug | info | warn | error"),
@@ -64,13 +67,14 @@ def generate_launch_description():
     imu_timeout_sec      = LaunchConfiguration("imu_timeout_sec")
     setpoint_timeout_sec = LaunchConfiguration("setpoint_timeout_sec")
     use_composition      = LaunchConfiguration("use_composition")
+    use_sim_time         = LaunchConfiguration("use_sim_time")
     log_level            = LaunchConfiguration("log_level")
 
     imu_bridge = ComposableNode(
         package="pecka_tvmc",
         plugin="pecka_tvmc::ImuBridgeNode",
         name="imu_bridge",
-        parameters=[imu_params, {"imu_topic": imu_topic}],
+        parameters=[imu_params, {"imu_topic": imu_topic, "use_sim_time": use_sim_time}],
         extra_arguments=[{"use_intra_process_comms": True}],
     )
 
@@ -86,6 +90,7 @@ def generate_launch_description():
                 "imu_timeout_sec":       imu_timeout_sec,
                 "setpoint_timeout_sec":  setpoint_timeout_sec,
                 "imu_topic":             imu_topic,
+                "use_sim_time":          use_sim_time,
             },
         ],
         extra_arguments=[{"use_intra_process_comms": True}],
@@ -95,7 +100,7 @@ def generate_launch_description():
         package="pecka_tvmc",
         plugin="pecka_tvmc::PwmBridgeNode",
         name="pwm_bridge",
-        parameters=[{"config_path": config_path}],
+        parameters=[{"config_path": config_path, "use_sim_time": use_sim_time}],
         extra_arguments=[{"use_intra_process_comms": True}],
     )
 
@@ -113,7 +118,8 @@ def generate_launch_description():
     imu_bridge_node = Node(
         package="pecka_tvmc", executable="imu_bridge_node",
         name="imu_bridge",
-        parameters=[imu_params, {"imu_topic": imu_topic}],
+        parameters=[imu_params, {"imu_topic": imu_topic, "use_sim_time": use_sim_time}],
+        arguments=["--ros-args", "--log-level", log_level],
         condition=UnlessCondition(use_composition),
         output="screen",
     )
@@ -128,15 +134,18 @@ def generate_launch_description():
                 "imu_timeout_sec":       imu_timeout_sec,
                 "setpoint_timeout_sec":  setpoint_timeout_sec,
                 "imu_topic":             imu_topic,
+                "use_sim_time":          use_sim_time,
             },
         ],
+        arguments=["--ros-args", "--log-level", log_level],
         condition=UnlessCondition(use_composition),
         output="screen",
     )
     pwm_bridge_node = Node(
         package="pecka_tvmc", executable="pwm_bridge_node",
         name="pwm_bridge",
-        parameters=[{"config_path": config_path}],
+        parameters=[{"config_path": config_path, "use_sim_time": use_sim_time}],
+        arguments=["--ros-args", "--log-level", log_level],
         condition=UnlessCondition(use_composition),
         output="screen",
     )

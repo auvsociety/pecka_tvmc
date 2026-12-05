@@ -102,10 +102,12 @@ class KB:
             return None
         ch = sys.stdin.read(1)
         if ch == "\x1b":                 # swallow escape sequences
-            select.select([sys.stdin], [], [], 0.02)
-            try: sys.stdin.read(4)
-            except Exception: pass
-            return None
+            r2, _, _ = select.select([sys.stdin], [], [], 0.02)
+            if r2:
+                try: sys.stdin.read(4)
+                except Exception: pass
+                return None
+            return "ESC"
         return ch
 
 _render_lock = threading.Lock()
@@ -148,11 +150,16 @@ class ThrusterTester(Node):
         self._pwm_neutral = int(self.get_parameter("pwm_neutral").value)
         self._n           = int(self.get_parameter("num_thrusters").value)
 
+        self._pwm_min     = PWM_MIN
+        self._pwm_max     = PWM_MAX
+
         cfg = _load_cfg()
         if cfg:
             spec = cfg.get("thrusterSpec", {})
             self._n           = int(spec.get("noOfThrusters", self._n))
             self._pwm_neutral = int(cfg.get("pwmNeutral", self._pwm_neutral))
+            self._pwm_min     = int(cfg.get("pwmMin", self._pwm_min))
+            self._pwm_max     = int(cfg.get("pwmMax", self._pwm_max))
 
         self._lock   = threading.Lock()
         self._pwm    = [self._pwm_neutral] * self._n
@@ -225,7 +232,7 @@ class ThrusterTester(Node):
                     col, arrow = RD, "◀ REV"
                 else:
                     col, arrow = YL, "● ZERO"
-                span  = max(1, PWM_MAX - neutral)
+                span  = max(1, self._pwm_max - neutral)
                 filled= min(16, max(1, int(abs(d) / span * 16)))
                 bar   = s(col, B) + "█" * filled + s(R, DIM) + "░" * (16 - filled) + R
                 ks    = s(col, B) + f"[{key}]" + R
@@ -267,24 +274,33 @@ class ThrusterTester(Node):
 
         return "".join(out)
 
-    def _sweep(self, direction: int) -> None:
+    def _sweep(self, kb: KB, direction: int) -> None:
         indices = list(range(self._n))
         if direction < 0:
             indices = list(reversed(indices))
         label = "forward" if direction > 0 else "reverse"
+        delta = self._pwm_test - self._pwm_neutral
+        sweep_pwm = (self._pwm_test if direction > 0
+                     else max(self._pwm_min, min(self._pwm_max, self._pwm_neutral - delta)))
+        aborted = False
         for i in indices:
             if not self._running:
                 break
             with self._lock:
-                self._status = f"Sweep {label}: T{i+1} @ {self._pwm_test} µs — press any key to abort"
-            self._spin(i, self._pwm_test)
+                self._status = f"Sweep {label}: T{i+1} @ {sweep_pwm} µs — press any key to abort"
+            self._spin(i, sweep_pwm)
             _render(self._frame())
             deadline = time.monotonic() + SWEEP_DWELL
             while time.monotonic() < deadline and self._running:
-                time.sleep(0.04)
+                if kb.read(timeout=0.04) is not None:
+                    aborted = True
+                    break
+            if aborted:
+                break
         self._pub_neutral()
         with self._lock:
-            self._status = f"✓ {label.capitalize()} sweep done"
+            self._status = ("✗ Sweep aborted" if aborted
+                            else f"✓ {label.capitalize()} sweep done")
 
     def run(self) -> None:
         held       = None
@@ -306,7 +322,7 @@ class ThrusterTester(Node):
                         with self._lock:
                             self._status = "Released — all neutral"
                 else:
-                    if ch in ("q", "Q", "\x03", "\x04"):
+                    if ch in ("ESC", "q", "Q", "\x03", "\x04"):
                         break
 
                     elif ch.isdigit():
@@ -324,18 +340,18 @@ class ThrusterTester(Node):
                                 self._status = f"✗ No thruster {ch} (have 1–{self._n})"
 
                     elif ch in ("f", "F"):
-                        self._sweep(+1)
+                        self._sweep(kb, +1)
 
                     elif ch in ("b", "B"):
-                        self._sweep(-1)
+                        self._sweep(kb, -1)
 
                     elif ch == "+":
-                        self._pwm_test = min(PWM_MAX, self._pwm_test + PWM_STEP)
+                        self._pwm_test = min(self._pwm_max, self._pwm_test + PWM_STEP)
                         with self._lock:
                             self._status = f"Test PWM → {self._pwm_test} µs"
 
                     elif ch == "-":
-                        self._pwm_test = max(PWM_MIN, self._pwm_test - PWM_STEP)
+                        self._pwm_test = max(self._pwm_min, self._pwm_test - PWM_STEP)
                         with self._lock:
                             self._status = f"Test PWM → {self._pwm_test} µs"
 
@@ -364,7 +380,7 @@ def main():
     os.environ["RCUTILS_LOGGING_BUFFERED_STREAM"] = "1"
     os.environ["RCUTILS_LOG_SEVERITY_THRESHOLD"]  = "FATAL"
 
-    rclpy.init()
+    rclpy.init(args=sys.argv)
     node = ThrusterTester()
 
     def _sig(_s, _f): node._running = False

@@ -1,10 +1,14 @@
 #include "pecka_tvmc/pwm_bridge_node.hpp"
 
-#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
+#include <ament_index_cpp/get_package_share_directory.hpp>
+
 namespace pecka_tvmc {
+
+using namespace std::chrono_literals;
 
 PwmBridgeNode::PwmBridgeNode(const rclcpp::NodeOptions& opts)
     : rclcpp::Node("pwm_bridge", opts)
@@ -14,8 +18,10 @@ PwmBridgeNode::PwmBridgeNode(const rclcpp::NodeOptions& opts)
   declare_parameter("config_path",
       ament_index_cpp::get_package_share_directory("pecka_tvmc")
       + "/config/config.json");
+  declare_parameter("thrust_timeout_sec", 0.5);
 
-  config_path_ = get_parameter("config_path").as_string();
+  config_path_      = get_parameter("config_path").as_string();
+  thrust_timeout_s_ = get_parameter("thrust_timeout_sec").as_double();
   try {
     config_ = loadThrusterConfig(config_path_);
   } catch (const std::exception& e) {
@@ -25,10 +31,11 @@ PwmBridgeNode::PwmBridgeNode(const rclcpp::NodeOptions& opts)
 
   const size_t n = static_cast<size_t>(config_.spec.number_of_thrusters);
   prev_thrust_.assign(n, 0.0f);
+  last_thrust_t_ = now();
 
-  // Subscribers
+  // Subscribers — RELIABLE matches MotionControllerNode::pub_raw_ so zero-thrust never drops
   sub_thrust_ = create_subscription<std_msgs::msg::Float32MultiArray>(
-      "pecka_tvmc/thrust_raw", sensor_qos_,
+      "pecka_tvmc/thrust_raw", cmd_qos_,
       [this](std_msgs::msg::Float32MultiArray::SharedPtr m){ thrustCb(m); });
 
   // Publishers
@@ -38,10 +45,34 @@ PwmBridgeNode::PwmBridgeNode(const rclcpp::NodeOptions& opts)
   pub_pwm_stamped_ = create_publisher<pecka_tvmc::msg::PwmValues>(
       "/pecka_tvmc/pwm_values", sensor_qos_);
 
+  timer_wdg_ = rclcpp::create_timer(
+      this, get_clock(), 100ms, [this]{ watchdogCb(); });
+
   // Send safe state on startup so ESCs initialise at neutral
   publishSafeState();
 
   RCLCPP_INFO(get_logger(), "PwmBridgeNode ready — publishing to /control/pwm");
+}
+
+PwmBridgeNode::~PwmBridgeNode() {
+  if (rclcpp::ok()) {
+    publishSafeState();
+  }
+}
+
+// ── watchdogCb
+void PwmBridgeNode::watchdogCb() {
+  if (thrust_timeout_s_ <= 0.0 || thrust_timeout_s_ >= 3600.0) return;
+  const bool any_nonzero = std::any_of(
+      prev_thrust_.begin(), prev_thrust_.end(),
+      [](float v) { return std::abs(v) > 1e-4f; });
+  if (!any_nonzero) return;
+
+  const double age = (now() - last_thrust_t_).nanoseconds() * 1e-9;
+  if (age > thrust_timeout_s_) {
+    RCLCPP_WARN(get_logger(), "[WDG] thrust_raw stale (%.2f s) — reverting PWM to neutral", age);
+    publishSafeState();
+  }
 }
 
 // ── thrustCb
@@ -53,8 +84,26 @@ void PwmBridgeNode::thrustCb(std_msgs::msg::Float32MultiArray::SharedPtr msg) {
     return;
   }
 
-  // Suppress publish if no meaningful change (saves micro-ROS bandwidth)
-  bool changed = false;
+  for (float v : msg->data) {
+    if (!std::isfinite(v)) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
+          "Non-finite thrust command received — ignoring");
+      return;
+    }
+  }
+
+  last_thrust_t_ = now();
+
+  const bool is_all_zero = std::all_of(
+      msg->data.begin(), msg->data.end(),
+      [](float v) { return std::abs(v) <= 1e-4f; });
+  const bool prev_all_zero = std::all_of(
+      prev_thrust_.begin(), prev_thrust_.end(),
+      [](float v) { return std::abs(v) <= 1e-4f; });
+
+  // Suppress publish if no meaningful change (saves micro-ROS bandwidth),
+  // EXCEPT never suppress a transition from non-zero to all-zero (safe state).
+  bool changed = (is_all_zero && !prev_all_zero);
   for (size_t i = 0; i < n && !changed; ++i)
     changed = std::abs(msg->data[i] - prev_thrust_[i]) > 0.05f;
   if (!changed) return;
@@ -74,7 +123,7 @@ void PwmBridgeNode::thrustCb(std_msgs::msg::Float32MultiArray::SharedPtr msg) {
         raw, config_.pwm_neutral,
         static_cast<int32_t>(config_.spec.deadband_pwm),
         config_.pwm_min, config_.pwm_max);
-    pwm_msg.data[i]               = pwm;
+    pwm_msg.data[i]                    = pwm;
     stamped.values[static_cast<int>(i)] = pwm;
   }
 
@@ -85,16 +134,27 @@ void PwmBridgeNode::thrustCb(std_msgs::msg::Float32MultiArray::SharedPtr msg) {
 // ── publishSafeState
 void PwmBridgeNode::publishSafeState() {
   const size_t n = static_cast<size_t>(config_.spec.number_of_thrusters);
+  std::fill(prev_thrust_.begin(), prev_thrust_.end(), 0.0f);
+
   std_msgs::msg::Int32MultiArray msg;
   msg.data.assign(n, config_.pwm_neutral);
   pub_pwm_->publish(msg);
+
+  pecka_tvmc::msg::PwmValues stamped;
+  stamped.header.stamp    = now();
+  stamped.header.frame_id = "base_link";
+  stamped.values.assign(n, config_.pwm_neutral);
+  pub_pwm_stamped_->publish(stamped);
+
   RCLCPP_INFO(get_logger(), "Safe state sent: all thrusters at %d µs",
               config_.pwm_neutral);
 }
 
 // ── computePwm
 int32_t PwmBridgeNode::computePwm(size_t idx, float norm_thrust) const {
-  if (idx >= config_.spec.thruster_types.size()) return config_.pwm_neutral;
+  if (idx >= config_.spec.thruster_types.size() || config_.spec.full_thrust <= 0.0f) {
+    return config_.pwm_neutral;
+  }
   const std::string& type = config_.spec.thruster_types[idx];
   auto it = config_.thrust_maps.find(type);
   if (it == config_.thrust_maps.end()) {
@@ -113,7 +173,7 @@ int32_t PwmBridgeNode::computePwm(size_t idx, float norm_thrust) const {
   return map.thrustToPwm(phys_thr);
 }
 
-}
+}  // namespace pecka_tvmc
 
 #include "rclcpp_components/register_node_macro.hpp"
 RCLCPP_COMPONENTS_REGISTER_NODE(pecka_tvmc::PwmBridgeNode)

@@ -42,15 +42,14 @@ motion_controller:
         integral_max:  30.0
 
       # ── HEAVE (depth control) ─────────────────────────────────────────────
-      # FIX-1: ko = buoyancy feed-forward (positive = vehicle is positively
-      # buoyant and needs downward thrust to hold depth).
+      # ko = buoyancy feed-forward trim in normalised thrust (-100..+100).
       # Tune procedure: hold vehicle at target depth, note steady-state PID
       # output, set that value as ko, then re-zero the integrator.
       heave:
         kp: 5.0
         ki: 0.5
         kd: 0.2
-        ko: 5.0           # ← tune per vehicle (upward thrust offset)
+        ko: 5.0           # ← tune per vehicle (steady depth-hold trim)
         acceptable_error: 0.02   # metres
         derivative_n: 10.0
         output_min: -80.0

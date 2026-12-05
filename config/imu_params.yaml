@@ -5,7 +5,9 @@ imu_bridge:
   ros__parameters:
     imu_frame_id:  "imu_link"
     base_frame_id: "base_link"
+    odom_frame_id: "odom"
     imu_topic: "/imu/data"        # published by xsens_mti_driver
+    publish_odom_tf: true         # broadcast odom -> base_link orientation TF
 
     # Mounting offset of IMU relative to vehicle CoM (metres)
     imu_x: 0.0

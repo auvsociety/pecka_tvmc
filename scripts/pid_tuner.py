@@ -35,9 +35,8 @@
 #   pecka_tvmc/control/command        (Command)
 # =============================================================================
 
-import datetime, logging, os, re, select, signal, sys
+import datetime, logging, math, os, re, select, signal, sys
 import termios, threading, time, tty, yaml
-import ament_index_python.packages as ament
 
 import rclpy
 from rclpy.node import Node
@@ -162,7 +161,7 @@ class KB:
         if not r:
             return None
         raw_data = os.read(self._fd, 8).decode('utf-8', errors='ignore')
-        
+
         # Map escape sequences to names
         mapping = {
             "\x1b[A": "UP",
@@ -171,7 +170,7 @@ class KB:
             "\x1b[D": "LEFT",
             "\x1b":   "ESC"
         }
-        
+
         return mapping.get(raw_data, raw_data)
 
 
@@ -448,6 +447,7 @@ class PidTuner(Node):
             s(YL, B) + f"  ── {DOF_NAMES[sel_dof]}" + R +
             s(DIM)   + f"  │  Target: {ds.target:+.3f} {unit}"
                        f"  │  Current: {ds.current:+.3f} {unit}"
+                       f"  │  AvgOut: {ds.output:+.1f}%"
                        f"  │  Mode: " + R +
             mode_tag
         ))
@@ -528,7 +528,7 @@ class PidTuner(Node):
         out.append(_line("  " + lk("↑↓") + " field   " +
                          lk("←→") + " DoF   " +
                          lk("+/-") + " adjust (auto-send)   " +
-                         lk("=/\_") + " ×10"))
+                         lk("=/\\_") + " ×10"))
         out.append(_line("  " + lk("s") + " closed   " +
                          lk("o") + " open   " +
                          lk("t") + " target   " +
@@ -604,7 +604,10 @@ class PidTuner(Node):
                     dof = self._selected_dof
                     raw = self._prompt(kb, f"\n  Target for {DOF_NAMES[dof]} ({DOF_UNITS[dof]}): ")
                     try:
-                        self.set_target(dof, float(raw))
+                        val = float(raw)
+                        if not math.isfinite(val):
+                            raise ValueError("non-finite")
+                        self.set_target(dof, val)
                     except ValueError:
                         self._status = f"✗ Invalid value: '{raw}'"
 
@@ -655,7 +658,7 @@ def main():
     os.environ["RCUTILS_LOGGING_BUFFERED_STREAM"] = "1"
     os.environ["RCUTILS_LOG_SEVERITY_THRESHOLD"]  = "FATAL"
 
-    rclpy.init()
+    rclpy.init(args=sys.argv)
     node = PidTuner()
 
     def _sig(_s, _f): node._running = False

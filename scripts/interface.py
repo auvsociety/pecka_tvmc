@@ -76,26 +76,26 @@ DOF_FEEDBACK = [False,   False,   True,    True,    True,    True]
 DOF_COUNT    = 6
 
 
-# ── PID presets (ported 1-to-1 from the original controller.py)
-HEAVE_KP       = -25.0;  HEAVE_KI  =  0.0;   HEAVE_KD  =  60.0
-HEAVE_TARGET   =  0.35 - (-0.08)              # 0.43
-HEAVE_DEADBAND =  0.05;  HEAVE_OFFSET = 0.0
+# ── PID presets (consistent positive sign convention matching pid_params.yaml)
+HEAVE_KP       =  5.0;   HEAVE_KI  =  0.5;   HEAVE_KD  =  0.2
+HEAVE_TARGET   =  0.43
+HEAVE_DEADBAND =  0.02;  HEAVE_OFFSET = 5.0
 
-PITCH_KP       = -0.25;  PITCH_KI  =  0.0;   PITCH_KD  =  50.0
-PITCH_TARGET   =  0.0  - (-5.0)               # 5.0
+PITCH_KP       =  1.5;   PITCH_KI  =  0.05;  PITCH_KD  =  0.1
+PITCH_TARGET   =  0.0
 PITCH_DEADBAND =  1.0
 
-ROLL_KP        =  0.0;   ROLL_KI   =  0.0;   ROLL_KD   =   0.0
-ROLL_TARGET    =  3.0;   ROLL_DEADBAND = 1.0
+ROLL_KP        =  1.5;   ROLL_KI   =  0.05;  ROLL_KD   =  0.1
+ROLL_TARGET    =  0.0;   ROLL_DEADBAND = 1.0
 
-YAW_KP         = -2.0;   YAW_KI    =  0.02;  YAW_KD    =  12.0
-YAW_TARGET     =  161.0 - (-7.3)              # 168.3
-YAW_DEADBAND   =  0.05
+YAW_KP         =  3.0;   YAW_KI    =  0.1;   YAW_KD    =  0.15
+YAW_TARGET     =  0.0
+YAW_DEADBAND   =  0.5
 
-PID_OUT_MIN  = -10.0
-PID_OUT_MAX  =  10.0
-PID_INT_MIN  = -25.0
-PID_INT_MAX  =  25.0
+PID_OUT_MIN  = -60.0
+PID_OUT_MAX  =  60.0
+PID_INT_MIN  = -20.0
+PID_INT_MAX  =  20.0
 
 # ── Manual thrust magnitude
 MANUAL_THRUST = 50.0
@@ -263,10 +263,8 @@ class ROVController(Node):
                             f"closed-loop blocked")
             return
 
-        # Zero manual thrust before handing over to PID
-        with self._lock:
-            self._thrust_cmd[dof] = 0.0
-        self._pub_thrust_now()
+        # Zero manual thrust for this DoF only before handing over to PID
+        self.release_thrust(dof)
 
         # Build preset for this DoF — all numeric fields explicitly float
         if dof == HEAVE:
@@ -446,7 +444,8 @@ class ROVController(Node):
             elif is_pid:
                 dband = {HEAVE: HEAVE_DEADBAND, PITCH: PITCH_DEADBAND,
                          ROLL:  ROLL_DEADBAND,  YAW:   YAW_DEADBAND}.get(i, 1.0)
-                cur_c = GR if abs(float(cur_p) - float(tgt_p)) <= dband else WH
+                err = (tgt_v - cur_v + 180.0) % 360.0 - 180.0 if i in (ROLL, PITCH, YAW) else (tgt_v - cur_v)
+                cur_c = GR if abs(err) <= dband else WH
             else:
                 cur_c = WH
 
@@ -581,7 +580,7 @@ def main():
     os.environ["RCUTILS_LOGGING_BUFFERED_STREAM"] = "1"
     os.environ["RCUTILS_LOG_SEVERITY_THRESHOLD"]  = "FATAL"
 
-    rclpy.init()
+    rclpy.init(args=sys.argv)
     node = ROVController()
 
     def _sig(_s, _f): node._running = False
