@@ -72,15 +72,20 @@ ros2 run micro_ros_setup create_agent_ws.sh
 ros2 run micro_ros_setup build_agent.sh
 ```
 
-### Xsens MTi-610 Driver (`xsens_ws`, separate workspace)
+### Xsens MTi Driver (`xsens_ws`, separate workspace)
+Clone the `auvsociety` fork (already patched for Ubuntu 22.04 / JetPack 6 `glibc ≥ 2.34` `StandardThread` scan hangs, `/dev/serial/by-id/...` symlink resolution, and FTDI `0403:6015` detection):
 ```bash
 mkdir -p xsens_ws/src && cd xsens_ws
 source /opt/ros/humble/setup.bash
-git clone https://github.com/DEMCON/ros2_xsens_mti_driver.git src/ros2_xsens_mti_driver
+git clone https://github.com/auvsociety/ros2_xsens_mti_driver.git src/ros2_xsens_mti_driver
 rosdep install --from-paths src --ignore-src -y
-colcon build --packages-select ros2_xsens_mti_driver
+colcon build --packages-select ros2_xsens_mti_driver --symlink-install
 ```
-Configure port/baudrate or `scan_for_devices` in `src/ros2_xsens_mti_driver/param/xsens_mti_node.yaml` if needed.
+
+**On the Jetson Orin (when both ESP32 and Xsens are plugged in)**:
+- `src/ros2_xsens_mti_driver/param/xsens_mti_node.yaml` is pre-configured with `scan_for_devices: false`, `baudrate: 115200`, and the bot's persistent `/dev/serial/by-id/...` FTDI symlink so it never collides with `/dev/ttyUSB0`/`/dev/ttyUSB1` or probes the ESP32 port.
+- If you swap the IMU USB cable/adapter, check `ls -l /dev/serial/by-id/` and update `port:` in `src/ros2_xsens_mti_driver/param/xsens_mti_node.yaml` (or set `scan_for_devices: true`).
+- *(If Ubuntu `brltty` is installed and claims the FTDI adapter, remove it: `sudo apt remove brltty`.)*
 
 ### Build & Test `pecka_tvmc` (from your AUV workspace root)
 ```bash
@@ -96,26 +101,31 @@ colcon test-result --verbose
 
 `pecka_tvmc.launch.py` starts `imu_bridge`, `motion_controller`, and `pwm_bridge`, and expects two external hardware drivers running in separate workspaces:
 - **micro-ROS agent** (`microros_ws`) — ESP32 PWM & depth bridge
-- **Xsens MTi-610 IMU driver** (`xsens_ws`, package `ros2_xsens_mti_driver`) — publishes `/imu/data` (`pecka_tvmc.launch.py` does **not** launch it automatically)
+- **Xsens MTi-610/MTi-630 IMU driver** (`xsens_ws`, package `ros2_xsens_mti_driver`) — publishes `/imu/data` (`pecka_tvmc.launch.py` does **not** launch it automatically)
 
 Run these in separate terminals in order (each from its workspace root):
 
 ### 1 — micro-ROS agent (from `microros_ws`)
+Use the ESP32's persistent `/dev/serial/by-id/...` symlink on the bot so it never collides with the Xsens IMU:
 ```bash
 source install/setup.bash
-ros2 run micro_ros_agent micro_ros_agent serial --dev /dev/ttyUSB0 -b 115200
+ros2 run micro_ros_agent micro_ros_agent serial --dev /dev/serial/by-id/<ESP32_SERIAL_ID> -b 115200
+# Or if only the ESP32 is on ttyUSB0:
+# ros2 run micro_ros_agent micro_ros_agent serial --dev /dev/ttyUSB0 -b 115200
 ```
 Wait for it to report a connection before continuing.
 
-### 2 — Xsens MTi-610 IMU driver (from `xsens_ws`)
+### 2 — Xsens MTi IMU driver (from `xsens_ws`)
 ```bash
 source install/setup.bash
 ros2 launch ros2_xsens_mti_driver xsens_mti_node.launch.py
 ```
-Verify the IMU is detected and publishing `/imu/data` (default `scan_for_devices: true` in `src/ros2_xsens_mti_driver/param/xsens_mti_node.yaml`):
+Verify the IMU is detected and publishing `/imu/data` (`src/ros2_xsens_mti_driver/param/xsens_mti_node.yaml`):
 ```bash
 ros2 topic hz /imu/data
 ros2 topic echo --once /imu/data
+# If testing locally on one machine while other ROS 2 nodes exist on the LAN, isolate with:
+# ROS_LOCALHOST_ONLY=1 ros2 topic echo --once /imu/data
 # Optional 3D orientation visualisation in RViz:
 # ros2 launch ros2_xsens_mti_driver display.launch.py
 ```
