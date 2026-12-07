@@ -27,7 +27,9 @@ class PwmBridgeNode : public rclcpp::Node {
   std::string    config_path_;
   std::vector<float> prev_thrust_;
   rclcpp::Time       last_thrust_t_;
+  rclcpp::Time       last_pub_t_;
   double             thrust_timeout_s_{0.5};
+  double             pwm_keepalive_s_{0.15};
 
   rclcpp::QoS sensor_qos_{rclcpp::QoS(10).best_effort().durability_volatile()};
   rclcpp::QoS cmd_qos_{rclcpp::QoS(50).reliable()};

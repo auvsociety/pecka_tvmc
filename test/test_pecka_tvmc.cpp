@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <numbers>
 #include <numeric>
@@ -7,7 +8,10 @@
 
 #include "pecka_tvmc/imu_bridge_node.hpp"
 #include "pecka_tvmc/pid_controller.hpp"
+#include "pecka_tvmc/pwm_bridge_node.hpp"
 #include "pecka_tvmc/thruster_config.hpp"
+#include "std_msgs/msg/float32_multi_array.hpp"
+#include "std_msgs/msg/int32_multi_array.hpp"
 
 using pecka_tvmc::ImuBridgeNode;
 using pecka_tvmc::PidController;
@@ -112,5 +116,73 @@ TEST(ImuBridgeMathTest, WrapDeg180AndQuaternionConversion) {
   EXPECT_NEAR(r, 0.0f, 1e-3f);
   EXPECT_NEAR(p, 0.0f, 1e-3f);
   EXPECT_NEAR(y, 90.0f, 1e-3f);
+}
+
+TEST(PwmBridgeTest, PeriodicKeepaliveRefreshesSteadyThrustAndDropsToNeutral) {
+  int argc = 0;
+  rclcpp::init(argc, nullptr);
+  struct RclcppGuard {
+    ~RclcppGuard() { if (rclcpp::ok()) rclcpp::shutdown(); }
+  } guard;
+
+  rclcpp::NodeOptions bridge_opts;
+  bridge_opts.parameter_overrides({
+      rclcpp::Parameter("config_path", std::string(PECKA_TEST_CONFIG_PATH)),
+      rclcpp::Parameter("pwm_keepalive_sec", 0.04),
+      rclcpp::Parameter("thrust_timeout_sec", 0.5),
+  });
+  auto bridge = std::make_shared<pecka_tvmc::PwmBridgeNode>(bridge_opts);
+  auto tester = std::make_shared<rclcpp::Node>("pwm_bridge_test_driver");
+
+  std::vector<std::vector<int32_t>> received_pwms;
+  auto sub = tester->create_subscription<std_msgs::msg::Int32MultiArray>(
+      "/control/pwm", rclcpp::QoS(50).reliable(),
+      [&](std_msgs::msg::Int32MultiArray::SharedPtr msg) {
+        received_pwms.push_back(msg->data);
+      });
+  auto pub = tester->create_publisher<std_msgs::msg::Float32MultiArray>(
+      "pecka_tvmc/thrust_raw", rclcpp::QoS(50).reliable());
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(bridge);
+  exec.add_node(tester);
+
+  // Publish steady surge-like thrust across 6 thrusters for ~180 ms
+  std_msgs::msg::Float32MultiArray cmd;
+  cmd.data = {50.0f, 50.0f, 50.0f, 0.0f, 0.0f, 0.0f};
+  for (int i = 0; i < 18; ++i) {
+    pub->publish(cmd);
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  size_t active_msgs = 0;
+  for (const auto& pwm : received_pwms) {
+    ASSERT_EQ(pwm.size(), 6u);
+    if (pwm[0] > 1525) {
+      EXPECT_GT(pwm[1], 1525);
+      EXPECT_GT(pwm[2], 1525);
+      EXPECT_EQ(pwm[3], 1500);
+      EXPECT_EQ(pwm[4], 1500);
+      EXPECT_EQ(pwm[5], 1500);
+      ++active_msgs;
+    }
+  }
+  EXPECT_GE(active_msgs, 3u) << "Keepalive did not re-publish steady PWM commands";
+
+  // Transition back to all-zero must publish neutral immediately without wait
+  cmd.data = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  pub->publish(cmd);
+  for (int i = 0; i < 5; ++i) {
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  ASSERT_FALSE(received_pwms.empty());
+  const auto& last = received_pwms.back();
+  ASSERT_EQ(last.size(), 6u);
+  for (int32_t v : last) {
+    EXPECT_EQ(v, 1500);
+  }
 }
 

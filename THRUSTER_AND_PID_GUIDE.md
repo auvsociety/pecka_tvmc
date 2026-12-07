@@ -76,10 +76,10 @@ Edit `src/pecka_tvmc/config/config.json` (relative to your AUV workspace root):
    - **Rule of thumb for the 6-thruster triangular frame**: `sway` is all `0.0`, and `surge`, `heave`, `roll`, `pitch`, `yaw` must remain **mutually orthogonal** (dot product = `0`).
    - If a thruster pushes opposite to your chosen positive DoF direction when given `+1`, flip its sign in that row (or swap two motor leads so all signs stay clean).
 
-Rebuild and run unit tests from your AUV workspace root (which also check `thrustVectors` orthogonality):
+Rebuild (if not already using `--symlink-install`) and run unit tests from your AUV workspace root (which also check `thrustVectors` orthogonality):
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --packages-select pecka_tvmc
+colcon build --packages-select pecka_tvmc --symlink-install
 colcon test --packages-select pecka_tvmc
 colcon test-result --verbose
 ```
@@ -183,10 +183,10 @@ Tune **one DoF at a time** (keep all other DoFs in `OPEN_LOOP` first):
   ```bash
   ros2 param dump /motion_controller
   ```
-- Copy the final gains into `src/pecka_tvmc/config/pid_params.yaml` (preserving `derivative_n`), then rebuild from your AUV workspace root:
+- Copy the final gains into `src/pecka_tvmc/config/pid_params.yaml` (preserving `derivative_n`), then rebuild from your AUV workspace root (or simply relaunch if built with `--symlink-install`):
   ```bash
   source /opt/ros/humble/setup.bash
-  colcon build --packages-select pecka_tvmc
+  colcon build --packages-select pecka_tvmc --symlink-install
   ```
 
 ---

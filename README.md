@@ -29,6 +29,7 @@ ROS 2 Humble port of `auvsociety/tvmc` + `tvmc-msg`, merged into one package.
 
 ### Safety
 - **Dual watchdog timers**: if IMU data or setpoints stop arriving, all thrusters go to 1500 µs (neutral). Both streams must recover before control resumes
+- **ESP32 watchdog keepalive**: `PwmBridgeNode` suppresses redundant unchanged `/control/pwm` traffic while publishing a `0.15 s` (`pwm_keepalive_sec`) heartbeat whenever thrusters are non-zero so the ESP32 thruster timeout never fires during steady holds
 - `PwmBridgeNode` sends all-1500 µs on startup so ESCs arm at neutral
 - Node destructor sends safe state before the process exits
 
@@ -90,9 +91,14 @@ colcon build --packages-select ros2_xsens_mti_driver --symlink-install
 ### Build & Test `pecka_tvmc` (from your AUV workspace root)
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --packages-select pecka_tvmc
+colcon build --packages-select pecka_tvmc --symlink-install
 colcon test --packages-select pecka_tvmc
 colcon test-result --verbose
+```
+Use `--symlink-install` so edits to `config/` (`config.json`, `pid_params.yaml`, `imu_params.yaml`), `launch/`, and `scripts/*.py` take effect immediately without rebuilding (restart the launched nodes to reload updated parameters/scripts). If switching an already-built workspace from a regular build to `--symlink-install`, clean the existing package build/install directories once first:
+```bash
+rm -rf build/pecka_tvmc install/pecka_tvmc
+colcon build --packages-select pecka_tvmc --symlink-install
 ```
 
 ---
@@ -219,7 +225,7 @@ ros2 run pecka_tvmc interface.py
 | `r` | Reset all |
 | `ESC` | Quit |
 
-> **Note:** The vehicle uses a 6-thruster triangular configuration (3 Surge + 3 Heave, no Sway). `interface.py` uses hardcoded PID presets when toggling a PID on — it does not read `pid_params.yaml`. To use the same tuned gains as the motion controller, use `pid_tuner.py` instead, which reads live parameters from `/motion_controller` at startup.
+> **Note:** The vehicle uses a 6-thruster triangular configuration (3 Surge + 3 Heave, no Sway). `config/config.json` changes (thruster count, allocation vectors, deadband, CSV thrust maps) apply automatically through `MotionControllerNode` and `PwmBridgeNode` when you drive via `interface.py` (immediately if built with `--symlink-install`). However, `interface.py` uses hardcoded PID presets when toggling a PID on (`h`/`j`/`k`/`l`) — it does not read `pid_params.yaml`. To use the same tuned gains as the motion controller, use `pid_tuner.py` instead, which reads live parameters from `/motion_controller` at startup.
 
 ---
 

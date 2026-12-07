@@ -19,9 +19,11 @@ PwmBridgeNode::PwmBridgeNode(const rclcpp::NodeOptions& opts)
       ament_index_cpp::get_package_share_directory("pecka_tvmc")
       + "/config/config.json");
   declare_parameter("thrust_timeout_sec", 0.5);
+  declare_parameter("pwm_keepalive_sec", 0.15);
 
   config_path_      = get_parameter("config_path").as_string();
   thrust_timeout_s_ = get_parameter("thrust_timeout_sec").as_double();
+  pwm_keepalive_s_  = get_parameter("pwm_keepalive_sec").as_double();
   try {
     config_ = loadThrusterConfig(config_path_);
   } catch (const std::exception& e) {
@@ -32,6 +34,7 @@ PwmBridgeNode::PwmBridgeNode(const rclcpp::NodeOptions& opts)
   const size_t n = static_cast<size_t>(config_.spec.number_of_thrusters);
   prev_thrust_.assign(n, 0.0f);
   last_thrust_t_ = now();
+  last_pub_t_    = last_thrust_t_;
 
   // Subscribers — RELIABLE matches MotionControllerNode::pub_raw_ so zero-thrust never drops
   sub_thrust_ = create_subscription<std_msgs::msg::Float32MultiArray>(
@@ -102,11 +105,15 @@ void PwmBridgeNode::thrustCb(std_msgs::msg::Float32MultiArray::SharedPtr msg) {
       [](float v) { return std::abs(v) <= 1e-4f; });
 
   // Suppress publish if no meaningful change (saves micro-ROS bandwidth),
-  // EXCEPT never suppress a transition from non-zero to all-zero (safe state).
+  // EXCEPT never suppress a transition from non-zero to all-zero (safe state)
+  // or a periodic keepalive while non-zero so the ESP32 watchdog stays fed.
   bool changed = (is_all_zero && !prev_all_zero);
   for (size_t i = 0; i < n && !changed; ++i)
     changed = std::abs(msg->data[i] - prev_thrust_[i]) > 0.05f;
-  if (!changed) return;
+  const double since_pub = (now() - last_pub_t_).nanoseconds() * 1e-9;
+  const bool keepalive_due =
+      !is_all_zero && (pwm_keepalive_s_ > 0.0) && (since_pub >= pwm_keepalive_s_);
+  if (!changed && !keepalive_due) return;
   std::copy(msg->data.begin(), msg->data.end(), prev_thrust_.begin());
 
   std_msgs::msg::Int32MultiArray pwm_msg;
@@ -129,6 +136,7 @@ void PwmBridgeNode::thrustCb(std_msgs::msg::Float32MultiArray::SharedPtr msg) {
 
   pub_pwm_->publish(pwm_msg);
   pub_pwm_stamped_->publish(stamped);
+  last_pub_t_ = now();
 }
 
 // ── publishSafeState
@@ -145,6 +153,7 @@ void PwmBridgeNode::publishSafeState() {
   stamped.header.frame_id = "base_link";
   stamped.values.assign(n, config_.pwm_neutral);
   pub_pwm_stamped_->publish(stamped);
+  last_pub_t_ = now();
 
   RCLCPP_INFO(get_logger(), "Safe state sent: all thrusters at %d µs",
               config_.pwm_neutral);

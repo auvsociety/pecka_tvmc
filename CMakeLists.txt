@@ -139,13 +139,14 @@ if(BUILD_TESTING)
   target_link_libraries(test_pecka_tvmc
     thruster_config
     imu_bridge_component
+    pwm_bridge_component
     "${cpp_typesupport_target}"
   )
   target_compile_definitions(test_pecka_tvmc PRIVATE
     PECKA_TEST_CONFIG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/config/config.json"
   )
   ament_target_dependencies(test_pecka_tvmc
-    rclcpp rclcpp_components sensor_msgs geometry_msgs tf2 tf2_ros tf2_geometry_msgs
+    rclcpp rclcpp_components std_msgs sensor_msgs geometry_msgs tf2 tf2_ros tf2_geometry_msgs
   )
 endif()
 

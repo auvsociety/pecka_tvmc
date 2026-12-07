@@ -507,10 +507,11 @@ class ROVController(Node):
 
     # ── Main loop
     def run(self) -> None:
-        held_keys:  dict[str, float] = {}
-        HOLD_GRACE = 0.5
-        dt         = 1.0 / 12
-        last_draw  = 0.0
+        held_keys:      dict[str, float] = {}
+        HOLD_GRACE      = 0.65   # > typical 500 ms OS initial key-repeat delay
+        dt              = 1.0 / 12
+        last_draw       = 0.0
+        last_keepalive  = 0.0
 
         os.write(sys.stdout.fileno(), (CLS + HC).encode())
 
@@ -519,29 +520,7 @@ class ROVController(Node):
                 ch  = kb.read(timeout=dt)
                 now = time.monotonic()
 
-                if ch is None:
-                    # Release keys whose grace window has expired
-                    expired = [k for k, until in held_keys.items()
-                                if now > until]
-                    for k in expired:
-                        del held_keys[k]
-                        if k in KEY_THRUST:
-                            self.release_thrust(KEY_THRUST[k][0])
-                    if expired:
-                        still = [KEY_THRUST[k][0]
-                                 for k in held_keys if k in KEY_THRUST]
-                        if not still:
-                            self._status = "Released — all neutral"
-
-                    # Re-publish thrust for still-held keys every loop tick
-                    # so the motion_controller setpoint watchdog doesn't fire
-                    for k, until in held_keys.items():
-                        if now < until and k in KEY_THRUST:
-                            dof, val = KEY_THRUST[k]
-                            if not self._pid_on[dof]:
-                                self.set_thrust(dof, val)
-
-                else:
+                if ch is not None:
                     if ch in ("ESC", "\x03", "\x04"):
                         break
 
@@ -567,6 +546,30 @@ class ROVController(Node):
                     elif ch in ("r", "R"):
                         held_keys.clear()
                         self.reset_all()
+
+                # Release keys whose grace window has expired
+                expired = [k for k, until in held_keys.items() if now > until]
+                for k in expired:
+                    del held_keys[k]
+                    if k in KEY_THRUST:
+                        still_same_dof = any(
+                            KEY_THRUST[ok][0] == KEY_THRUST[k][0]
+                            for ok in held_keys if ok in KEY_THRUST
+                        )
+                        if not still_same_dof:
+                            self.release_thrust(KEY_THRUST[k][0])
+                if expired and not any(k in KEY_THRUST for k in held_keys):
+                    self._status = "Released — all neutral"
+
+                # Re-publish thrust for still-held keys periodically
+                # so the motion_controller setpoint watchdog doesn't fire
+                if now - last_keepalive >= dt:
+                    for k, until in held_keys.items():
+                        if now < until and k in KEY_THRUST:
+                            dof, val = KEY_THRUST[k]
+                            if not self._pid_on[dof]:
+                                self.set_thrust(dof, val)
+                    last_keepalive = now
 
                 if now - last_draw >= dt:
                     _render(self._frame(held_keys))
