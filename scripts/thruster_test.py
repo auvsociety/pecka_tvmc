@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 # Controls:
-#   1–9   Hold to spin that thruster at TEST PWM; release → neutral
+#   1–6   Hold to spin that thruster at TEST PWM; release → neutral
 #   f     Forward sweep (each thruster for SWEEP_DWELL seconds)
 #   b     Backward sweep
 #   +/-   Raise/lower test PWM by 10 µs
@@ -144,7 +144,7 @@ class ThrusterTester(Node):
 
         self.declare_parameter("pwm_test",      PWM_NEUTRAL + 100)
         self.declare_parameter("pwm_neutral",   PWM_NEUTRAL)
-        self.declare_parameter("num_thrusters", 7)
+        self.declare_parameter("num_thrusters", 6)
 
         self._pwm_test    = int(self.get_parameter("pwm_test").value)
         self._pwm_neutral = int(self.get_parameter("pwm_neutral").value)
@@ -251,7 +251,7 @@ class ThrusterTester(Node):
 
         # legend
         def lk(k: str) -> str: return s(YL, B) + f"[{k}]" + R
-        out.append(_row(lk("1-9") + " Hold=test   " +
+        out.append(_row(lk(f"1-{min(9, n)}") + " Hold=test   " +
                          lk("f") + " Fwd sweep  " +
                          lk("b") + " Rev sweep"))
         out.append(_row(lk("+/-") + " PWM ±10 µs  " +

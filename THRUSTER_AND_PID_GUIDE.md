@@ -33,48 +33,47 @@ ros2 run pecka_tvmc thruster_test.py
 ```
 
 Key controls:
-- `1`–`7` (hold): spin thruster `T1..T7` at `Test PWM` (default `1600 µs`); release → `1500 µs`.
+- `1`–`6` (hold): spin thruster `T1..T6` at `Test PWM` (default `1600 µs`); release → `1500 µs`.
 - `+` / `-`: adjust `Test PWM` by `±10 µs`.
 - `f` / `b`: forward (`+`) or reverse (`-`) sequential sweep across all thrusters (press any key to abort).
 - `r`: reset all thrusters to neutral; `q` or `ESC`: quit safely.
 
 ### 1.3 Record Thruster Table & Deadband
-For every index `1..7` in `/control/pwm`, verify and write down:
+For every index `1..6` in `/control/pwm`, verify and write down:
 
 | Index (`0`-based) | Topic Key | Physical Location on Frame | Thrust Direction at `1600 µs` (`>1500`) | ESC Deadband Threshold |
 |---|---|---|---|---|
-| `0` | `1` | e.g., Front-Left (horizontal) | Forward / Backward / Inward / Outward | e.g., `1525 µs` |
-| `1` | `2` | e.g., Front-Right (horizontal) | | |
-| `2` | `3` | e.g., Rear-Left (horizontal) | | |
-| `3` | `4` | e.g., Rear-Right (horizontal) | | |
-| `4` | `5` | e.g., Heave Front | Up / Down | |
-| `5` | `6` | e.g., Heave Left | Up / Down | |
-| `6` | `7` | e.g., Heave Right | Up / Down | |
+| `0` | `1` | e.g., Surge Top-Left | Forward / Backward | e.g., `1525 µs` |
+| `1` | `2` | e.g., Surge Top-Right | Forward / Backward | |
+| `2` | `3` | e.g., Surge Bottom-Center | Forward / Backward | |
+| `3` | `4` | e.g., Heave Front-Left | Down / Up | |
+| `4` | `5` | e.g., Heave Front-Right | Down / Up | |
+| `5` | `6` | e.g., Heave Rear-Center | Down / Up | |
 
 ### 1.4 Update `config/config.json`
 Edit `src/pecka_tvmc/config/config.json` (relative to your AUV workspace root):
 
 1. **`thrusterSpec`**:
-   - `noOfThrusters`: total thruster count (`7`).
+   - `noOfThrusters`: total thruster count (`6`).
    - `minThrust` / `maxThrust` / `fullThrust`: normalised scale (`-100` / `100` / `100`).
    - `deadbandPwm`: µs around `pwmNeutral` snapped to `1500 µs` (`25` → `1475..1525 µs`). Adjust if your ESCs start spinning earlier/later.
    - `thrustMaps`: per-thruster curve name (`"t200"` or `"t100"`), matching array length `noOfThrusters`.
 2. **Global PWM bounds**:
    - `pwmMin` (`1100`), `pwmNeutral` (`1500`), `pwmMax` (`1900`), `pwmOffset` (`0`).
    - Note: `PwmBridgeNode` caps physical thrust symmetrically at `min(|map_min|, |map_max|)` so `+100` and `-100` produce equal magnitude force.
-3. **`thrustVectors` (6 × N allocation matrix)**:
-   Each row defines how a `+` DoF command (`+100` max) mixes across thrusters `0..6`:
+3. **`thrustVectors` (6 × 6 allocation matrix: 3 Surge + 3 Heave, no Sway)**:
+   Each row defines how a `+` DoF command (`+100` max) mixes across thrusters `0..5`:
    ```json
    "thrustVectors": {
-     "surge": [ 0.707,  0.707, -0.707, -0.707,  0.0,  0.0,  0.0],
-     "sway":  [-0.707,  0.707, -0.707,  0.707,  0.0,  0.0,  0.0],
-     "heave": [ 0.0,    0.0,   0.0,    0.0,    1.0,  1.0,  1.0],
-     "roll":  [ 0.0,    0.0,   0.0,    0.0,    0.0,  0.5, -0.5],
-     "pitch": [ 0.0,    0.0,   0.0,    0.0,    0.5, -0.25,-0.25],
-     "yaw":   [ 0.707, -0.707, -0.707, 0.707,  0.0,  0.0,  0.0]
+     "surge": [ 1.0,    1.0,   1.0,   0.0,   0.0,   0.0],
+     "sway":  [ 0.0,    0.0,   0.0,   0.0,   0.0,   0.0],
+     "heave": [ 0.0,    0.0,   0.0,   1.0,   1.0,   1.0],
+     "roll":  [ 0.0,    0.0,   0.0,   0.5,  -0.5,   0.0],
+     "pitch": [-0.25,  -0.25,  0.5,   0.25,  0.25, -0.5],
+     "yaw":   [ 0.707, -0.707, 0.0,   0.0,   0.0,   0.0]
    }
    ```
-   - **Rule of thumb for vectored 4-thruster frames**: `surge`, `sway`, and `yaw` must be **mutually orthogonal** (dot product = `0`). Never let `sway == ±yaw`.
+   - **Rule of thumb for the 6-thruster triangular frame**: `sway` is all `0.0`, and `surge`, `heave`, `roll`, `pitch`, `yaw` must remain **mutually orthogonal** (dot product = `0`).
    - If a thruster pushes opposite to your chosen positive DoF direction when given `+1`, flip its sign in that row (or swap two motor leads so all signs stay clean).
 
 Rebuild and run unit tests from your AUV workspace root (which also check `thrustVectors` orthogonality):
@@ -104,11 +103,10 @@ Optional third terminal to watch exact PWM values:
 ```bash
 ros2 topic echo /control/pwm
 ```
-Test each DoF key (`w/s` Surge, `v/b` Sway, `a/d` Yaw, `z/x` Heave, `q/e` Roll, `u/i` Pitch) and verify:
-- `+surge` (`w`): all 4 horizontal thrusters push backward (vehicle moves **forward**).
-- `+sway` (`v`): horizontal thrusters produce pure sideways thrust with **no yaw torque**.
-- `+yaw` (`d`): horizontal thrusters produce pure yaw torque with **no surge/sway**.
-- `+heave` (`z`), `+roll` (`q`), `+pitch` (`u`): vertical thrusters push in the expected vehicle-frame directions.
+Test each DoF key (`w/s` Surge, `a/d` Yaw, `z/x` Heave, `q/e` Roll, `u/i` Pitch — `Sway` is unused) and verify:
+- `+surge` (`w`): all 3 Surge thrusters push backward (vehicle moves **forward** cleanly with minimal yaw/pitch drift).
+- `+yaw` (`d`): the 2 Top Surge thrusters produce pure yaw torque with **no net surge**.
+- `+heave` (`z`), `+roll` (`q`), `+pitch` (`u`): the 3 Heave thrusters (and Pitch trim) push in the expected vehicle-frame directions.
 
 ### 2.2 Start & Test the Xsens MTi-610 Driver, Then Verify Sign Alignment
 `pecka_tvmc.launch.py` does **not** launch the Xsens IMU driver; start `ros2_xsens_mti_driver` in its own terminal from `xsens_ws`:

@@ -67,7 +67,12 @@ TEST(PidControllerTest, LiveGainUpdatePreservesIntegralState) {
 
 TEST(ThrusterConfigTest, LoadsDefaultConfigWithOrthogonalThrustVectors) {
   const auto cfg = pecka_tvmc::loadThrusterConfig(PECKA_TEST_CONFIG_PATH);
-  ASSERT_EQ(cfg.spec.number_of_thrusters, 7);
+  ASSERT_EQ(cfg.spec.number_of_thrusters, 6);
+
+  // Sway is unused in the 3-surge + 3-heave triangular configuration
+  for (float v : cfg.vectors.sway) {
+    EXPECT_FLOAT_EQ(v, 0.0f);
+  }
 
   auto dot = [](const std::vector<float>& a, const std::vector<float>& b) {
     float s = 0.0f;

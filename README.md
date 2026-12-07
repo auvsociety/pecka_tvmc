@@ -191,7 +191,7 @@ Publishes directly to `/control/pwm`. Hold a number key to spin that thruster; r
 ```bash
 ros2 run pecka_tvmc thruster_test.py
 ```
-Keys: `1`–`9` hold to test · `f`/`b` forward/backward sweep · `+`/`-` adjust PWM · `r` reset · `q` quit
+Keys: `1`–`6` hold to test · `f`/`b` forward/backward sweep · `+`/`-` adjust PWM · `r` reset · `q` quit
 
 ### `pid_tuner.py`
 Arrow-key PID tuner. Every `+`/`-` sends the updated gain to the motion controller immediately.
@@ -213,14 +213,13 @@ ros2 run pecka_tvmc interface.py
 | `w`/`s` | Surge |
 | `a`/`d` | Yaw |
 | `z`/`x` | Heave |
-| `v`/`b` | Sway |
 | `q`/`e` | Roll |
 | `u`/`i` | Pitch |
 | `h`/`j`/`k`/`l` | Toggle Heave / Pitch / Roll / Yaw PID |
 | `r` | Reset all |
 | `ESC` | Quit |
 
-> **Note:** `interface.py` uses hardcoded PID presets when toggling a PID on — it does not read `pid_params.yaml`. To use the same tuned gains as the motion controller, use `pid_tuner.py` instead, which reads live parameters from `/motion_controller` at startup.
+> **Note:** The vehicle uses a 6-thruster triangular configuration (3 Surge + 3 Heave, no Sway). `interface.py` uses hardcoded PID presets when toggling a PID on — it does not read `pid_params.yaml`. To use the same tuned gains as the motion controller, use `pid_tuner.py` instead, which reads live parameters from `/motion_controller` at startup.
 
 ---
 

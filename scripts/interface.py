@@ -105,7 +105,6 @@ KEY_THRUST: dict[str, tuple[int, float]] = {
     "w": (SURGE,  MANUAL_THRUST),  "s": (SURGE, -MANUAL_THRUST),
     "a": (YAW,   -MANUAL_THRUST),  "d": (YAW,    MANUAL_THRUST),
     "z": (HEAVE,  MANUAL_THRUST),  "x": (HEAVE, -MANUAL_THRUST),
-    "v": (SWAY,   MANUAL_THRUST),  "b": (SWAY,  -MANUAL_THRUST),
     "q": (ROLL,   MANUAL_THRUST),  "e": (ROLL,  -MANUAL_THRUST),
     "u": (PITCH,  MANUAL_THRUST),  "i": (PITCH, -MANUAL_THRUST),
 }
@@ -389,14 +388,18 @@ class ROVController(Node):
             # ── Plain-text column strings (widths are exact)
             name_p = f"{DOF_NAMES[i]:<6}"                 # 6
 
-            if is_pid:
+            if i == SWAY:
+                mode_p = "UNUSED  "                        # 8 (no sway thrusters)
+            elif is_pid:
                 mode_p = "CLOSED  "                        # 8
             elif is_act:
                 mode_p = "MANUAL  "                        # 8
             else:
                 mode_p = "OPEN    "                        # 8
 
-            if is_pid:
+            if i == SWAY:
+                thr_p = "  (n/a) "                        # 8
+            elif is_pid:
                 thr_p = " (PID)  "                        # 8
             else:
                 thr_p = f"{tc:>+8.1f}"                    # 8
@@ -482,7 +485,7 @@ class ROVController(Node):
 
         out.append(_row(
             lk("w/s") + " Surge    " + lk("a/d") + " Yaw    " +
-            lk("z/x") + " Heave    " + lk("v/b") + " Sway"))
+            lk("z/x") + " Heave"))
         out.append(_row(
             lk("q/e") + " Roll     " + lk("u/i") + " Pitch"))
         out.append(_row(
@@ -554,6 +557,9 @@ class ROVController(Node):
                                 f"  {DOF_NAMES[dof]} "
                                 f"{'FWD' if val > 0 else 'REV'} "
                                 f"@ {MANUAL_THRUST:.0f} — release to stop")
+
+                    elif ch in ("v", "b", "V", "B"):
+                        self._status = "  SWAY is unused in the 6-thruster config"
 
                     elif ch in KEY_PID:
                         self.pid_toggle(KEY_PID[ch])
