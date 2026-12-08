@@ -89,10 +89,10 @@ _DEFAULT_PID_PRESETS: dict[int, dict[str, float]] = {
             "output_min": -100.0, "output_max": 100.0, "integral_min": -25.0, "integral_max": 25.0},
 }
 _DEFAULT_PID_TARGETS: dict[int, float] = {
-    HEAVE: 0.43,
+    HEAVE: 0.24,
     PITCH: 0.0,
     ROLL:  0.0,
-    YAW:   0.0,
+    YAW:  75.0,
 }
 
 
