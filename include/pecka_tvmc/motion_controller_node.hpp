@@ -112,6 +112,10 @@ class MotionControllerNode : public rclcpp::Node {
 
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
   
+  static bool dofHasPid(uint8_t d) noexcept {
+    return d == HEAVE || d == ROLL || d == PITCH || d == YAW;
+  }
+
   static inline constexpr std::array<const char*, DOF_COUNT> kDofNames{
       "surge", "sway", "heave", "roll", "pitch", "yaw"};
 };

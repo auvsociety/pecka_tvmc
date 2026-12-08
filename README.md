@@ -265,7 +265,7 @@ ros2 param dump /motion_controller   # save current state
 | File | Purpose |
 |---|---|
 | `config/config.json` | Thruster count, allocation vectors, deadband, T200/T100 thrust→PWM map paths |
-| `config/pid_params.yaml` | Default PID gains for all 6 DoFs, watchdog timeouts |
+| `config/pid_params.yaml` | Default PID gains for feedback DoFs (`heave`, `roll`, `pitch`, `yaw`) and watchdog timeouts |
 | `config/imu_params.yaml` | IMU mounting offsets (x, y, z, roll, pitch, yaw) |
 | `config/t200.csv` | Blue Robotics T200 thrust (kgf) → PWM (µs) at 12 V |
 | `config/t100.csv` | Blue Robotics T100 thrust (kgf) → PWM (µs) |

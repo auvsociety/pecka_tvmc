@@ -47,7 +47,7 @@ from rclpy.qos import (QoSProfile, ReliabilityPolicy, DurabilityPolicy,
 
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import GetParameters, SetParameters
-from pecka_tvmc.msg import Command, SensorData, TargetPoint, ThrustVector
+from pecka_tvmc.msg import Command, DoF, SensorData, TargetPoint, ThrustVector
 from pecka_tvmc.srv import SetControlMode
 
 # ── Kill ALL logging before anything else ────────────────────────────────────
@@ -101,12 +101,18 @@ def _render(frame: str) -> None:
     with _render_lock:
         os.write(sys.stdout.fileno(), (HOME + frame).encode())
 
-# ── DoF definitions ───────────────────────────────────────────────────────────
-DOF_NAMES    = ["SURGE", "SWAY", "HEAVE", "ROLL", "PITCH", "YAW"]
-DOF_UNITS    = ["m",     "m",    "m",     "°",    "°",     "°"]
-DOF_COUNT    = 6
-# Surge & Sway have no position sensor — closed-loop PID is not possible.
-DOF_FEEDBACK = [False,   False,  True,    True,   True,    True]
+# ── DoF definitions (feedback-capable PID DoFs only; surge is open-loop, sway unused)
+PID_DOFS = [
+    ("HEAVE", "heave", DoF.HEAVE, "m"),
+    ("ROLL",  "roll",  DoF.ROLL,  "°"),
+    ("PITCH", "pitch", DoF.PITCH, "°"),
+    ("YAW",   "yaw",   DoF.YAW,   "°"),
+]
+DOF_NAMES = [d[0] for d in PID_DOFS]
+DOF_KEYS  = [d[1] for d in PID_DOFS]
+DOF_IDS   = [d[2] for d in PID_DOFS]
+DOF_UNITS = [d[3] for d in PID_DOFS]
+DOF_COUNT = len(PID_DOFS)
 
 # Fields shown per DoF (in display order)
 GAIN_FIELDS  = ["kp", "ki", "kd", "ko", "acceptable_error"]
@@ -250,21 +256,20 @@ class PidTuner(Node):
             return
         with self._lock:
             active = [
-                (d, self._dof_state[d].target)
-                for d in range(DOF_COUNT)
-                if self._dof_state[d].mode == SetControlMode.Request.CLOSED_LOOP
+                (DOF_IDS[i], self._dof_state[i].target)
+                for i in range(DOF_COUNT)
+                if self._dof_state[i].mode == SetControlMode.Request.CLOSED_LOOP
             ]
-        for dof, tgt in active:
-            self._pub_target.publish(TargetPoint(dof=dof, target=float(tgt)))
+        for dof_id, tgt in active:
+            self._pub_target.publish(TargetPoint(dof=dof_id, target=float(tgt)))
 
     # ── Subscriber callbacks ──────────────────────────────────────────────────
     def _on_sensor_data(self, msg: SensorData):
         with self._lock:
-            self._dof_state[2].current = msg.depth
-            self._dof_state[3].current = msg.roll
-            self._dof_state[4].current = msg.pitch
-            self._dof_state[5].current = msg.yaw
-            # Surge (0) and Sway (1) have no position sensor — left at 0.0
+            self._dof_state[0].current = msg.depth
+            self._dof_state[1].current = msg.roll
+            self._dof_state[2].current = msg.pitch
+            self._dof_state[3].current = msg.yaw
 
     def _on_thrust_vector(self, msg: ThrustVector):
         if msg.thrust:
@@ -285,8 +290,7 @@ class PidTuner(Node):
         return done.wait(timeout=timeout) and fut.exception() is None
 
     def _try_load_params(self):
-        dof_keys = ["surge", "sway", "heave", "roll", "pitch", "yaw"]
-        names = [f"pid.{k}.{f}" for k in dof_keys for f in ALL_FIELDS]
+        names = [f"pid.{k}.{f}" for k in DOF_KEYS for f in ALL_FIELDS]
         if not self._cli_get_params.wait_for_service(timeout_sec=1.5):
             self._status = "Using default gains (/motion_controller not found)"
             return
@@ -306,10 +310,9 @@ class PidTuner(Node):
         self._status = "Loaded live params from /motion_controller"
 
     # ── Publishers & service actions ──────────────────────────────────────────
-    def _build_dof_params(self, dof: int) -> list[Parameter]:
-        dof_keys = ["surge", "sway", "heave", "roll", "pitch", "yaw"]
-        pfx = f"pid.{dof_keys[dof]}."
-        g = self._dof_state[dof].gains
+    def _build_dof_params(self, idx: int) -> list[Parameter]:
+        pfx = f"pid.{DOF_KEYS[idx]}."
+        g = self._dof_state[idx].gains
         return [
             Parameter(
                 name=pfx + field,
@@ -346,28 +349,24 @@ class PidTuner(Node):
         else:
             self._status = "✗ Failed sending all gains"
 
-    def set_mode(self, dof: int, mode: int):
-        if mode == SetControlMode.Request.CLOSED_LOOP and not DOF_FEEDBACK[dof]:
-            self._status = (f"✗ {DOF_NAMES[dof]} has no position feedback — "
-                            f"closed-loop blocked")
-            return
-        req = SetControlMode.Request(dof=dof, mode=mode, apply_all=False)
+    def set_mode(self, idx: int, mode: int):
+        req = SetControlMode.Request(dof=DOF_IDS[idx], mode=mode, apply_all=False)
         if not self._call_threaded(self._cli_mode, req):
             self._status = "✗ /pecka_tvmc/set_control_mode unavailable"
             return
         with self._lock:
-            self._dof_state[dof].mode = mode
+            self._dof_state[idx].mode = mode
         tag = "CLOSED-LOOP" if mode == SetControlMode.Request.CLOSED_LOOP else "OPEN-LOOP"
-        self._status = f"✓ {DOF_NAMES[dof]} → {tag}"
+        self._status = f"✓ {DOF_NAMES[idx]} → {tag}"
 
-    def set_target(self, dof: int, target: float):
+    def set_target(self, idx: int, target: float):
         t = TargetPoint()
-        t.dof    = dof
+        t.dof    = DOF_IDS[idx]
         t.target = target
         self._pub_target.publish(t)
         with self._lock:
-            self._dof_state[dof].target = target
-        self._status = f"✓ {DOF_NAMES[dof]} target = {target:.3f} {DOF_UNITS[dof]}"
+            self._dof_state[idx].target = target
+        self._status = f"✓ {DOF_NAMES[idx]} target = {target:.3f} {DOF_UNITS[idx]}"
 
     def reset_all(self):
         c = Command()
@@ -393,9 +392,8 @@ class PidTuner(Node):
 
     # ── YAML save / load ──────────────────────────────────────────────────────
     def save_yaml(self, path: str):
-        dof_keys = ["surge", "sway", "heave", "roll", "pitch", "yaw"]
         data = {key: dict(self._dof_state[i].gains)
-                for i, key in enumerate(dof_keys)}
+                for i, key in enumerate(DOF_KEYS)}
         payload = {"motion_controller": {"ros__parameters": {"pid": data}}}
         with open(path, "w") as f:
             yaml.dump(payload, f, default_flow_style=False)
@@ -404,11 +402,10 @@ class PidTuner(Node):
     def load_yaml(self, path: str):
         with open(path) as f:
             data = yaml.safe_load(f)
-        dof_keys = ["surge", "sway", "heave", "roll", "pitch", "yaw"]
         pid = (data.get("motion_controller", {})
                    .get("ros__parameters", {})
                    .get("pid", {}))
-        for i, key in enumerate(dof_keys):
+        for i, key in enumerate(DOF_KEYS):
             dp = pid.get(key, {})
             for field in ALL_FIELDS:
                 if field in dp:
@@ -461,30 +458,22 @@ class PidTuner(Node):
         # ── DoF selector tabs ─────────────────────────────────────────────
         tabs = ""
         for i, name in enumerate(DOF_NAMES):
-            has_fb  = DOF_FEEDBACK[i]
             mode_ch = "C" if dof_states[i].mode == SetControlMode.Request.CLOSED_LOOP else "O"
             mod_ch  = "*" if dof_states[i].modified else " "
-            fb_ch   = "" if has_fb else "!"      # "!" = no feedback warning
-            label   = f" [{i+1}]{name}({mode_ch}){mod_ch}{fb_ch} "
+            label   = f" [{i+1}]{name}({mode_ch}){mod_ch} "
             if i == sel_dof:
                 tabs += s(BG, B, WH) + label + R
             else:
-                col = DIM if has_fb else s(DIM, RD)
-                tabs += col + label + R
+                tabs += DIM + label + R
         out.append(_line(tabs))
         out.append(_line(""))
 
         # ── Info line for selected DoF ─────────────────────────────────────
         ds     = dof_states[sel_dof]
         unit   = DOF_UNITS[sel_dof]
-        has_fb = DOF_FEEDBACK[sel_dof]
-
-        if has_fb:
-            mode_tag = (s(GR, B) + "CLOSED ◉" + R
-                        if ds.mode == SetControlMode.Request.CLOSED_LOOP
-                        else s(DIM) + "OPEN ○" + R)
-        else:
-            mode_tag = s(RD) + "NO FEEDBACK — open-loop only" + R
+        mode_tag = (s(GR, B) + "CLOSED ◉" + R
+                    if ds.mode == SetControlMode.Request.CLOSED_LOOP
+                    else s(DIM) + "OPEN ○" + R)
 
         out.append(_line(
             s(YL, B) + f"  ── {DOF_NAMES[sel_dof]}" + R +
@@ -541,16 +530,13 @@ class PidTuner(Node):
 
         for i in range(DOF_COUNT):
             di = dof_states[i]
-            fb = DOF_FEEDBACK[i]
 
             # Build each colored segment from plain text first
             mod_r  = (s(YL) + "*" + R) if di.modified else " "
             name_r = ((s(B) if i == sel_dof else s(DIM)) +
                       f"{DOF_NAMES[i]:<6}" + R)
 
-            if not fb:
-                mode_r = s(RD) + "n/f" + R
-            elif di.mode == SetControlMode.Request.CLOSED_LOOP:
+            if di.mode == SetControlMode.Request.CLOSED_LOOP:
                 mode_r = s(GR) + "CLO" + R
             else:
                 mode_r = s(DIM) + "OPN" + R

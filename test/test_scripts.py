@@ -27,15 +27,15 @@ class TestInterfacePidYaml(unittest.TestCase):
         presets, targets, resolved = interface.load_pid_presets(yaml_path)
 
         self.assertEqual(resolved, os.path.realpath(yaml_path))
-        self.assertAlmostEqual(presets[interface.HEAVE]["kp"], 5.0)
-        self.assertAlmostEqual(presets[interface.HEAVE]["ki"], 0.5)
-        self.assertAlmostEqual(presets[interface.HEAVE]["kd"], 0.2)
-        self.assertAlmostEqual(presets[interface.HEAVE]["ko"], 5.0)
-        self.assertAlmostEqual(presets[interface.HEAVE]["output_max"], 80.0)
-        self.assertAlmostEqual(presets[interface.ROLL]["output_max"], 60.0)
+        self.assertAlmostEqual(presets[interface.HEAVE]["kp"], 12.0)
+        self.assertAlmostEqual(presets[interface.HEAVE]["ki"], 1.2)
+        self.assertAlmostEqual(presets[interface.HEAVE]["kd"], 4.0)
+        self.assertAlmostEqual(presets[interface.HEAVE]["ko"], 18.0)
+        self.assertAlmostEqual(presets[interface.HEAVE]["output_max"], 100.0)
+        self.assertAlmostEqual(presets[interface.ROLL]["output_max"], 80.0)
         self.assertAlmostEqual(presets[interface.ROLL]["integral_max"], 15.0)
-        self.assertAlmostEqual(presets[interface.YAW]["kp"], 3.0)
-        self.assertAlmostEqual(presets[interface.YAW]["acceptable_error"], 0.5)
+        self.assertAlmostEqual(presets[interface.YAW]["kp"], 6.0)
+        self.assertAlmostEqual(presets[interface.YAW]["acceptable_error"], 1.0)
         self.assertAlmostEqual(targets[interface.HEAVE], 0.43)
 
     def test_custom_yaml_overrides_gains_and_optional_target(self):

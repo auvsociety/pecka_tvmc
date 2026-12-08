@@ -52,18 +52,19 @@ void MotionControllerNode::declareParameters() {
   declare_parameter("imu_timeout_sec",      0.5, desc("SensorData watchdog timeout s (>=3600 or <=0 disables)"));
   declare_parameter("setpoint_timeout_sec", 2.0, desc("Setpoint watchdog timeout s (>=3600 or <=0 disables)"));
 
-  for (const char* n : kDofNames) {
-    const std::string pfx = std::string("pid.") + n;
-    declare_parameter(pfx + ".kp",               1.0,  desc("Kp " + std::string(n)));
-    declare_parameter(pfx + ".ki",               0.0,  desc("Ki " + std::string(n)));
-    declare_parameter(pfx + ".kd",               0.0,  desc("Kd " + std::string(n)));
-    declare_parameter(pfx + ".ko",               0.0,  desc("Feed-forward " + std::string(n)));
-    declare_parameter(pfx + ".acceptable_error", 0.01, desc("Deadband " + std::string(n)));
-    declare_parameter(pfx + ".derivative_n",    10.0,  desc("Deriv LP N " + std::string(n)));
-    declare_parameter(pfx + ".output_min",    -100.0,  desc("Output min " + std::string(n)));
-    declare_parameter(pfx + ".output_max",     100.0,  desc("Output max " + std::string(n)));
-    declare_parameter(pfx + ".integral_min",   -50.0,  desc("Integral min " + std::string(n)));
-    declare_parameter(pfx + ".integral_max",    50.0,  desc("Integral max " + std::string(n)));
+  for (uint8_t d = 0; d < DOF_COUNT; ++d) {
+    if (!dofHasPid(d)) continue;
+    const std::string pfx = std::string("pid.") + kDofNames[d];
+    declare_parameter(pfx + ".kp",               1.0,  desc("Kp " + std::string(kDofNames[d])));
+    declare_parameter(pfx + ".ki",               0.0,  desc("Ki " + std::string(kDofNames[d])));
+    declare_parameter(pfx + ".kd",               0.0,  desc("Kd " + std::string(kDofNames[d])));
+    declare_parameter(pfx + ".ko",               0.0,  desc("Feed-forward " + std::string(kDofNames[d])));
+    declare_parameter(pfx + ".acceptable_error", 0.01, desc("Deadband " + std::string(kDofNames[d])));
+    declare_parameter(pfx + ".derivative_n",    10.0,  desc("Deriv LP N " + std::string(kDofNames[d])));
+    declare_parameter(pfx + ".output_min",    -100.0,  desc("Output min " + std::string(kDofNames[d])));
+    declare_parameter(pfx + ".output_max",     100.0,  desc("Output max " + std::string(kDofNames[d])));
+    declare_parameter(pfx + ".integral_min",   -50.0,  desc("Integral min " + std::string(kDofNames[d])));
+    declare_parameter(pfx + ".integral_max",    50.0,  desc("Integral max " + std::string(kDofNames[d])));
   }
 
   param_cb_ = add_on_set_parameters_callback(
@@ -90,7 +91,7 @@ void MotionControllerNode::initControllers() {
   for (uint8_t d = 0; d < DOF_COUNT; ++d) {
     modes_[d]      = pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP;
     dof_thrust_[d] = 0.0f;
-    applyParamsToPid(d);
+    if (dofHasPid(d)) applyParamsToPid(d);
   }
   // Angular DoFs use shortest-path error
   pids_[ROLL].setAngular(true);
@@ -368,9 +369,20 @@ void MotionControllerNode::handleSetControlMode(
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     if (req->apply_all) {
-      for (uint8_t d = 0; d < DOF_COUNT; ++d) setControlMode(d, req->mode);
-      resp->success = true; resp->message = "Applied to all DoFs";
+      for (uint8_t d = 0; d < DOF_COUNT; ++d) {
+        const uint8_t target_mode =
+            (req->mode == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP && !dofHasPid(d))
+                ? pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP
+                : req->mode;
+        setControlMode(d, target_mode);
+      }
+      resp->success = true; resp->message = "Applied to supported DoFs";
     } else if (req->dof < DOF_COUNT) {
+      if (req->mode == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP && !dofHasPid(req->dof)) {
+        resp->success = false;
+        resp->message = std::string(kDofNames[req->dof]) + " has no position feedback (open-loop only)";
+        return;
+      }
       setControlMode(req->dof, req->mode);
       resp->success = true; resp->message = "Applied to DoF " + std::to_string(req->dof);
     } else {
@@ -417,6 +429,7 @@ MotionControllerNode::onParamChange(const std::vector<rclcpp::Parameter>& params
       continue;
     }
     for (uint8_t d = 0; d < DOF_COUNT; ++d) {
+      if (!dofHasPid(d)) continue;
       const std::string pfx = std::string("pid.") + kDofNames[d] + ".";
       if (name.compare(0, pfx.size(), pfx) == 0) {
         PidController::Gains  g = pids_[d].gains();

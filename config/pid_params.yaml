@@ -13,84 +13,60 @@ motion_controller:
     imu_timeout_sec:         0.5      # WDG: safe-state if SensorData stalls > 0.5 s
     setpoint_timeout_sec:    2.0      # WDG: safe-state if no setpoint > 2 s
 
-    # ── SURGE ──────────────────────────────────────────────────────────────
+    # ── HEAVE (depth control) ─────────────────────────────────────────────
+    # Only feedback-capable DoFs (heave, roll, pitch, yaw) have PID controllers;
+    # surge is open-loop and sway is unused on the 6-thruster triangular frame.
     pid:
-      surge:
-        kp: 2.0
-        ki: 0.1
-        kd: 0.05
-        ko: 0.0
-        acceptable_error: 0.05
-        derivative_n: 10.0
-        output_min: -100.0
-        output_max:  100.0
-        integral_min: -30.0
-        integral_max:  30.0
-
-      # ── SWAY ─────────────────────────────────────────────────────────────
-      sway:
-        kp: 2.0
-        ki: 0.1
-        kd: 0.05
-        ko: 0.0
-        acceptable_error: 0.05
-        derivative_n: 10.0
-        output_min: -100.0
-        output_max:  100.0
-        integral_min: -30.0
-        integral_max:  30.0
-
-      # ── HEAVE (depth control) ─────────────────────────────────────────────
       # ko = buoyancy feed-forward trim in normalised thrust (-100..+100).
       # Tune procedure: hold vehicle at target depth, note steady-state PID
       # output, set that value as ko, then re-zero the integrator.
       heave:
-        kp: 5.0
-        ki: 0.5
-        kd: 0.2
-        ko: 5.0           # ← tune per vehicle (steady depth-hold trim)
-        acceptable_error: 0.02   # metres
+        kp: 12.0
+        ki: 1.2
+        kd: 4.0
+        ko: 18.0          # ← tune per vehicle (steady depth-hold trim)
+        acceptable_error: 0.03   # metres
         derivative_n: 10.0
-        output_min: -80.0
-        output_max:  80.0
-        integral_min: -20.0
-        integral_max:  20.0
+        output_min: -100.0
+        output_max:  100.0
+        integral_min: -30.0
+        integral_max:  30.0
 
       # ── ROLL ──────────────────────────────────────────────────────────────
       roll:
-        kp: 1.5
+        kp: 2.0
         ki: 0.05
-        kd: 0.1
+        kd: 0.3
         ko: 0.0
-        acceptable_error: 1.0    # degrees
+        acceptable_error: 1.5    # degrees
         derivative_n: 10.0
-        output_min: -60.0
-        output_max:  60.0
+        output_min: -80.0
+        output_max:  80.0
         integral_min: -15.0
         integral_max:  15.0
 
       # ── PITCH ─────────────────────────────────────────────────────────────
       pitch:
-        kp: 1.5
+        kp: 2.5
         ki: 0.05
-        kd: 0.1
+        kd: 0.4
         ko: 0.0
-        acceptable_error: 1.0    # degrees
+        acceptable_error: 1.5    # degrees
         derivative_n: 10.0
-        output_min: -60.0
-        output_max:  60.0
+        output_min: -80.0
+        output_max:  80.0
         integral_min: -15.0
         integral_max:  15.0
 
       # ── YAW (heading) — angular wraparound active ─────────────────────────
       yaw:
-        kp: 3.0
-        ki: 0.1
-        kd: 0.15
+        kp: 6.0
+        ki: 0.15
+        kd: 0.8
         ko: 0.0
-        acceptable_error: 0.5    # degrees
+        acceptable_error: 1.0    # degrees
         derivative_n: 10.0
-        output_min: -80.0
-        output_max:  80.0
-        integral_min: -20.0
-        integral_max:  20.0
+        output_min: -100.0
+        output_max:  100.0
+        integral_min: -25.0
+        integral_max:  25.0

@@ -233,6 +233,20 @@ TEST(MotionControllerTest, SensorDataDepthValidDrivesHeaveAndResetsSafely) {
   exec.add_node(tester);
 
   ASSERT_TRUE(cli_mode->wait_for_service(std::chrono::seconds(1)));
+
+  // Surge and Sway have no feedback sensors and must reject closed-loop mode
+  for (uint8_t ol_dof : {pecka_tvmc::msg::DoF::SURGE, pecka_tvmc::msg::DoF::SWAY}) {
+    auto bad_req = std::make_shared<pecka_tvmc::srv::SetControlMode::Request>();
+    bad_req->dof = ol_dof;
+    bad_req->mode = pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP;
+    bad_req->apply_all = false;
+    auto bad_fut = cli_mode->async_send_request(bad_req);
+    while (bad_fut.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
+      exec.spin_some();
+    }
+    EXPECT_FALSE(bad_fut.get()->success);
+  }
+
   auto req = std::make_shared<pecka_tvmc::srv::SetControlMode::Request>();
   req->dof = pecka_tvmc::msg::DoF::HEAVE;
   req->mode = pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP;

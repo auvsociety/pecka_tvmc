@@ -79,18 +79,14 @@ PID_FIELD_KEYS = (
 
 # Fallback presets (overridden by config/pid_params.yaml)
 _DEFAULT_PID_PRESETS: dict[int, dict[str, float]] = {
-    SURGE: {"kp": 2.0, "ki": 0.1,  "kd": 0.05, "ko": 0.0, "acceptable_error": 0.05,
+    HEAVE: {"kp": 12.0, "ki": 1.2,  "kd": 4.0,  "ko": 18.0, "acceptable_error": 0.03,
             "output_min": -100.0, "output_max": 100.0, "integral_min": -30.0, "integral_max": 30.0},
-    SWAY:  {"kp": 2.0, "ki": 0.1,  "kd": 0.05, "ko": 0.0, "acceptable_error": 0.05,
-            "output_min": -100.0, "output_max": 100.0, "integral_min": -30.0, "integral_max": 30.0},
-    HEAVE: {"kp": 5.0, "ki": 0.5,  "kd": 0.2,  "ko": 5.0, "acceptable_error": 0.02,
-            "output_min": -80.0,  "output_max": 80.0,  "integral_min": -20.0, "integral_max": 20.0},
-    ROLL:  {"kp": 1.5, "ki": 0.05, "kd": 0.1,  "ko": 0.0, "acceptable_error": 1.0,
-            "output_min": -60.0,  "output_max": 60.0,  "integral_min": -15.0, "integral_max": 15.0},
-    PITCH: {"kp": 1.5, "ki": 0.05, "kd": 0.1,  "ko": 0.0, "acceptable_error": 1.0,
-            "output_min": -60.0,  "output_max": 60.0,  "integral_min": -15.0, "integral_max": 15.0},
-    YAW:   {"kp": 3.0, "ki": 0.1,  "kd": 0.15, "ko": 0.0, "acceptable_error": 0.5,
-            "output_min": -80.0,  "output_max": 80.0,  "integral_min": -20.0, "integral_max": 20.0},
+    ROLL:  {"kp": 2.0,  "ki": 0.05, "kd": 0.3,  "ko": 0.0,  "acceptable_error": 1.5,
+            "output_min": -80.0,  "output_max": 80.0,  "integral_min": -15.0, "integral_max": 15.0},
+    PITCH: {"kp": 2.5,  "ki": 0.05, "kd": 0.4,  "ko": 0.0,  "acceptable_error": 1.5,
+            "output_min": -80.0,  "output_max": 80.0,  "integral_min": -15.0, "integral_max": 15.0},
+    YAW:   {"kp": 6.0,  "ki": 0.15, "kd": 0.8,  "ko": 0.0,  "acceptable_error": 1.0,
+            "output_min": -100.0, "output_max": 100.0, "integral_min": -25.0, "integral_max": 25.0},
 }
 _DEFAULT_PID_TARGETS: dict[int, float] = {
     HEAVE: 0.43,
