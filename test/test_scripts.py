@@ -94,7 +94,7 @@ class TestMissionStateMachine(unittest.TestCase):
         dt = 0.1
         # Wait state before any samples arrive
         out = sm.step(tel, t)
-        self.assertEqual(out.state, mission_sm.MissionState.WAIT_FOR_SENSORS)
+        self.assertEqual(out.state, mission_sm.MissionStateMachine.wait_for_sensors)
 
         seen_states = [out.state]
         yaw_targets_during_turn = []
@@ -114,41 +114,41 @@ class TestMissionStateMachine(unittest.TestCase):
             if out.state != seen_states[-1]:
                 seen_states.append(out.state)
 
-            if out.state == mission_sm.MissionState.DIVE:
+            if out.state == mission_sm.MissionStateMachine.dive:
                 # Plant converges toward target_depth_m
                 depth += 0.25 * (cfg.target_depth_m - depth)
-            elif out.state == mission_sm.MissionState.SWIM_OUT:
+            elif out.state == mission_sm.MissionStateMachine.swim_out:
                 self.assertAlmostEqual(out.surge_thrust, 40.0)
                 self.assertAlmostEqual(out.targets[mission_sm.DoF.YAW], 170.0)
-            elif out.state == mission_sm.MissionState.TURN_180_CW:
+            elif out.state == mission_sm.MissionStateMachine.turn_180_cw:
                 self.assertAlmostEqual(out.surge_thrust, 0.0)
                 yaw_targets_during_turn.append(out.targets[mission_sm.DoF.YAW])
                 # Follow slewed yaw setpoint smoothly clockwise
                 err = mission_sm.angular_error_deg(out.targets[mission_sm.DoF.YAW], yaw)
                 yaw = mission_sm.wrap_deg_180(yaw + err)
-            elif out.state == mission_sm.MissionState.SWIM_BACK:
+            elif out.state == mission_sm.MissionStateMachine.swim_back:
                 self.assertAlmostEqual(out.surge_thrust, 40.0)
                 self.assertAlmostEqual(out.targets[mission_sm.DoF.YAW], -10.0)
-            elif out.state == mission_sm.MissionState.HOLD_POSITION_DEPTH:
+            elif out.state == mission_sm.MissionStateMachine.hold_position_depth:
                 self.assertAlmostEqual(out.surge_thrust, 0.0)
                 self.assertAlmostEqual(out.targets[mission_sm.DoF.HEAVE], 0.60)
                 self.assertAlmostEqual(out.targets[mission_sm.DoF.YAW], -10.0)
-            elif out.state == mission_sm.MissionState.COMPLETE:
+            elif out.state == mission_sm.MissionStateMachine.complete:
                 self.assertTrue(out.safe_stop)
                 break
 
         self.assertEqual(
             seen_states,
             [
-                mission_sm.MissionState.WAIT_FOR_SENSORS,
-                mission_sm.MissionState.ARM_AND_STABILIZE,
-                mission_sm.MissionState.DIVE,
-                mission_sm.MissionState.SWIM_OUT,
-                mission_sm.MissionState.SETTLE_BEFORE_TURN,
-                mission_sm.MissionState.TURN_180_CW,
-                mission_sm.MissionState.SWIM_BACK,
-                mission_sm.MissionState.HOLD_POSITION_DEPTH,
-                mission_sm.MissionState.COMPLETE,
+                mission_sm.MissionStateMachine.wait_for_sensors,
+                mission_sm.MissionStateMachine.arm_and_stabilize,
+                mission_sm.MissionStateMachine.dive,
+                mission_sm.MissionStateMachine.swim_out,
+                mission_sm.MissionStateMachine.settle_before_turn,
+                mission_sm.MissionStateMachine.turn_180_cw,
+                mission_sm.MissionStateMachine.swim_back,
+                mission_sm.MissionStateMachine.hold_position_depth,
+                mission_sm.MissionStateMachine.complete,
             ],
         )
         # Ensure turn stepped monotonically clockwise across the +/-180 boundary
@@ -165,9 +165,29 @@ class TestMissionStateMachine(unittest.TestCase):
         tel = mission_sm.TelemetrySnapshot(sample_count=1, last_stamp_sec=1.0, depth_m=0.0, yaw_deg=0.0)
         sm.step(tel, 1.0)
         out = sm.step(tel, 1.8)
-        self.assertEqual(out.state, mission_sm.MissionState.ABORTED)
+        self.assertEqual(out.state, mission_sm.MissionStateMachine.aborted)
         self.assertTrue(out.safe_stop)
         self.assertIn("Sensor telemetry lost", sm.abort_reason)
+
+    def test_dive_timeout_aborts_safely(self):
+        cfg = mission_sm.MissionConfig(
+            target_depth_m=1.0,
+            arm_settle_sec=0.1,
+            dive_timeout_sec=0.5,
+        )
+        sm = mission_sm.MissionStateMachine(cfg)
+        tel = mission_sm.TelemetrySnapshot(sample_count=1, last_stamp_sec=0.0, depth_m=0.0, yaw_deg=0.0)
+        t = 0.0
+        for _ in range(15):
+            t += 0.1
+            tel.sample_count += 1
+            tel.last_stamp_sec = t
+            out = sm.step(tel, t)
+            if out.state == mission_sm.MissionStateMachine.aborted:
+                break
+        self.assertEqual(out.state, mission_sm.MissionStateMachine.aborted)
+        self.assertTrue(out.safe_stop)
+        self.assertIn("Dive timeout", sm.abort_reason)
 
 
 if __name__ == "__main__":

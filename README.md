@@ -242,7 +242,7 @@ ros2 run pecka_tvmc interface.py
 > **Note:** The vehicle uses a 6-thruster triangular configuration (3 Surge + 3 Heave, no Sway). Both `config/config.json` (allocation matrix, deadband, thrust maps) and `config/pid_params.yaml` (PID gains and limits) apply when using `interface.py` (`h`/`j`/`k`/`l` reload `config/pid_params.yaml` on toggle). For interactive live gain tuning and YAML export, use `pid_tuner.py`.
 
 ### `mission_sm.py`
-Autonomous finite-state machine mission (`WAIT_FOR_SENSORS` → `ARM_AND_STABILIZE` → `DIVE` → `SWIM_OUT` → `SETTLE_BEFORE_TURN` → `TURN_180_CW` → `SWIM_BACK` → `HOLD_POSITION_DEPTH`) with live pose/depth/PWM logging and automatic safe-stop on exit or telemetry loss:
+Autonomous finite-state machine mission built on `python-statemachine` (`pip install python-statemachine` if not already installed; `WAIT_FOR_SENSORS` → `ARM_AND_STABILIZE` → `DIVE` → `SWIM_OUT` → `SETTLE_BEFORE_TURN` → `TURN_180_CW` → `SWIM_BACK` → `HOLD_POSITION_DEPTH`) with live pose/depth/PWM logging and automatic safe-stop on exit or telemetry loss:
 ```bash
 ros2 run pecka_tvmc mission_sm.py --depth 0.50 --surge-thrust 35.0 --swim-time 6.0
 ```

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pecka_tvmc — State-machine autonomous mission runner.
+pecka_tvmc — State-machine autonomous mission runner (python-statemachine).
 
 Sequence:
   WAIT_FOR_SENSORS -> ARM_AND_STABILIZE -> DIVE -> SWIM_OUT
@@ -15,11 +15,12 @@ MotionControllerNode's shortest-angular-path PID never flips CCW across +/-180.
 
 import argparse
 from dataclasses import dataclass, field
-from enum import Enum, auto
 import os
 import signal
 import sys
 import yaml
+
+from statemachine import State, StateMachine
 
 import rclpy
 from rclpy.node import Node
@@ -97,19 +98,6 @@ def load_pid_yaml(yaml_path: "str | None" = None) -> "tuple[dict[int, dict[str, 
     return out, resolved
 
 
-class MissionState(Enum):
-    WAIT_FOR_SENSORS = auto()
-    ARM_AND_STABILIZE = auto()
-    DIVE = auto()
-    SWIM_OUT = auto()
-    SETTLE_BEFORE_TURN = auto()
-    TURN_180_CW = auto()
-    SWIM_BACK = auto()
-    HOLD_POSITION_DEPTH = auto()
-    COMPLETE = auto()
-    ABORTED = auto()
-
-
 @dataclass
 class MissionConfig:
     target_depth_m: float = 0.50
@@ -155,7 +143,7 @@ class TelemetrySnapshot:
 
 @dataclass
 class MissionOutput:
-    state: MissionState
+    state: State
     closed_loop_dofs: tuple[int, ...]
     surge_thrust: float = 0.0
     sway_thrust: float = 0.0
@@ -166,12 +154,54 @@ class MissionOutput:
     events: list[tuple[str, str]] = field(default_factory=list)  # (level, msg)
 
 
-class MissionStateMachine:
-    """Deterministic finite-state machine for dive -> swim -> 180 CW -> return -> hold."""
+class MissionStateMachine(StateMachine):
+    """Finite-state machine for dive -> swim -> 180 CW -> return -> hold."""
+
+    wait_for_sensors    = State("WAIT_FOR_SENSORS", initial=True)
+    arm_and_stabilize   = State("ARM_AND_STABILIZE")
+    dive                = State("DIVE")
+    swim_out            = State("SWIM_OUT")
+    settle_before_turn  = State("SETTLE_BEFORE_TURN")
+    turn_180_cw         = State("TURN_180_CW")
+    swim_back           = State("SWIM_BACK")
+    hold_position_depth = State("HOLD_POSITION_DEPTH")
+    complete            = State("COMPLETE", final=True)
+    aborted             = State("ABORTED", final=True)
+
+    tick = (
+        wait_for_sensors.to(arm_and_stabilize, cond="sensors_ready")
+        | wait_for_sensors.to.itself(unless="sensors_ready", internal=True)
+        | arm_and_stabilize.to(dive, cond="arm_settled")
+        | arm_and_stabilize.to.itself(unless="arm_settled", internal=True)
+        | dive.to(aborted, cond="dive_timed_out")
+        | dive.to(swim_out, cond="dive_settled")
+        | dive.to.itself(unless="dive_done_or_timed_out", internal=True)
+        | swim_out.to(settle_before_turn, cond="swim_out_done")
+        | swim_out.to.itself(unless="swim_out_done", internal=True)
+        | settle_before_turn.to(turn_180_cw, cond="pre_turn_settled")
+        | settle_before_turn.to.itself(unless="pre_turn_settled", internal=True)
+        | turn_180_cw.to(aborted, cond="turn_timed_out")
+        | turn_180_cw.to(swim_back, cond="turn_settled")
+        | turn_180_cw.to.itself(unless="turn_done_or_timed_out", internal=True)
+        | swim_back.to(hold_position_depth, cond="swim_back_done")
+        | swim_back.to.itself(unless="swim_back_done", internal=True)
+        | hold_position_depth.to(complete, cond="hold_done")
+        | hold_position_depth.to.itself(unless="hold_done", internal=True)
+    )
+
+    abort_mission = (
+        wait_for_sensors.to(aborted)
+        | arm_and_stabilize.to(aborted)
+        | dive.to(aborted)
+        | swim_out.to(aborted)
+        | settle_before_turn.to(aborted)
+        | turn_180_cw.to(aborted)
+        | swim_back.to(aborted)
+        | hold_position_depth.to(aborted)
+    )
 
     def __init__(self, cfg: MissionConfig):
         self.cfg = cfg
-        self.state = MissionState.WAIT_FOR_SENSORS
         self.mission_start_sec: "float | None" = None
         self.state_enter_sec: "float | None" = None
         self._last_step_sec: "float | None" = None
@@ -183,46 +213,32 @@ class MissionStateMachine:
         self.turned_deg = 0.0
         self.abort_reason = ""
 
+        # Step scratchpad consumed by guards & transition actions
+        self._tel = TelemetrySnapshot()
+        self._now_sec = 0.0
+        self._dt = 0.0
+        self._events: list[tuple[str, str]] = []
+        self._pending_reason = ""
+        super().__init__()
+
+    @property
+    def state(self) -> State:
+        """Currently active python-statemachine State."""
+        return next(iter(self.configuration))
+
     def mission_elapsed(self, now_sec: float) -> float:
         return 0.0 if self.mission_start_sec is None else max(0.0, now_sec - self.mission_start_sec)
 
     def state_elapsed(self, now_sec: float) -> float:
         return 0.0 if self.state_enter_sec is None else max(0.0, now_sec - self.state_enter_sec)
 
-    def _transition(
-        self,
-        new_state: MissionState,
-        now_sec: float,
-        reason: str,
-        events: list[tuple[str, str]],
-    ) -> None:
-        old = self.state
-        self.state = new_state
-        self.state_enter_sec = now_sec
-        self._settle_since_sec = None
-        events.append((
-            "INFO",
-            f"[t=+{self.mission_elapsed(now_sec):6.1f}s] STATE {old.name} -> {new_state.name} | {reason}",
-        ))
-
-    def _abort(self, now_sec: float, reason: str, events: list[tuple[str, str]]) -> None:
-        self.abort_reason = reason
-        old = self.state
-        self.state = MissionState.ABORTED
-        self.state_enter_sec = now_sec
-        self._settle_since_sec = None
-        events.append((
-            "ERROR",
-            f"[t=+{self.mission_elapsed(now_sec):6.1f}s] ABORT {old.name} -> ABORTED | {reason}",
-        ))
-
-    def _check_settled(self, condition: bool, now_sec: float, required_sec: float) -> bool:
+    def _check_settled(self, condition: bool, required_sec: float) -> bool:
         if not condition:
             self._settle_since_sec = None
             return False
         if self._settle_since_sec is None:
-            self._settle_since_sec = now_sec
-        return (now_sec - self._settle_since_sec) >= required_sec
+            self._settle_since_sec = self._now_sec
+        return (self._now_sec - self._settle_since_sec) >= required_sec
 
     def _targets_for(self, heave: float, yaw: float) -> dict[int, float]:
         return {
@@ -232,6 +248,203 @@ class MissionStateMachine:
             DoF.YAW:   float(wrap_deg_180(yaw)),
         }
 
+    # ── Guard predicates
+    def sensors_ready(self) -> bool:
+        return self._tel.sample_count >= 1 and self._tel.last_stamp_sec >= 0.0
+
+    def arm_settled(self) -> bool:
+        return self.state_elapsed(self._now_sec) >= self.cfg.arm_settle_sec
+
+    def dive_settled(self) -> bool:
+        depth_err = abs(self.cfg.target_depth_m - self._tel.depth_m)
+        return self._check_settled(depth_err <= self.cfg.depth_tolerance_m, self.cfg.dive_settle_sec)
+
+    def dive_timed_out(self) -> bool:
+        return self.state_elapsed(self._now_sec) > self.cfg.dive_timeout_sec
+
+    def dive_done_or_timed_out(self) -> bool:
+        return self.dive_timed_out() or self.dive_settled()
+
+    def swim_out_done(self) -> bool:
+        return self.state_elapsed(self._now_sec) >= self.cfg.swim_duration_sec
+
+    def pre_turn_settled(self) -> bool:
+        return self.state_elapsed(self._now_sec) >= self.cfg.pre_turn_settle_sec
+
+    def turn_timed_out(self) -> bool:
+        return self.state_elapsed(self._now_sec) > self.cfg.turn_timeout_sec
+
+    def turn_settled(self) -> bool:
+        yaw_err = abs(angular_error_deg(self.return_yaw_deg, self._tel.yaw_deg))
+        ramp_done = self.turned_deg >= 180.0 - 1e-3
+        return self._check_settled(ramp_done and yaw_err <= self.cfg.yaw_tolerance_deg, self.cfg.turn_settle_sec)
+
+    def turn_done_or_timed_out(self) -> bool:
+        return self.turn_timed_out() or self.turn_settled()
+
+    def swim_back_done(self) -> bool:
+        return self.state_elapsed(self._now_sec) >= self.cfg.effective_return_duration()
+
+    def hold_done(self) -> bool:
+        return self.cfg.hold_duration_sec > 0.0 and self.state_elapsed(self._now_sec) >= self.cfg.hold_duration_sec
+
+    # ── Transition actions & logging hooks
+    def on_enter_arm_and_stabilize(self) -> None:
+        self.start_yaw_deg = wrap_deg_180(self._tel.yaw_deg)
+        self.return_yaw_deg = wrap_deg_180(self.start_yaw_deg + self.cfg.cw_sign * 180.0)
+        self._pending_reason = (
+            f"Sensors live (depth={self._tel.depth_m:.2f} m, yaw={self.start_yaw_deg:+.1f}°, "
+            f"roll={self._tel.roll_deg:+.1f}°, pitch={self._tel.pitch_deg:+.1f}°); "
+            f"planned return yaw={self.return_yaw_deg:+.1f}°"
+        )
+
+    def on_enter_dive(self) -> None:
+        self._pending_reason = (
+            f"Closed-loop stabilized (HEAVE/ROLL/PITCH/YAW); "
+            f"diving to {self.cfg.target_depth_m:.2f} m at yaw={self.start_yaw_deg:+.1f}°"
+        )
+
+    def on_enter_swim_out(self) -> None:
+        self._pending_reason = (
+            f"Depth settled at {self._tel.depth_m:.2f} m "
+            f"(err {self.cfg.target_depth_m - self._tel.depth_m:+.2f} m); "
+            f"swimming forward @ surge={self.cfg.surge_thrust:+.1f} for {self.cfg.swim_duration_sec:.1f} s"
+        )
+
+    def on_enter_settle_before_turn(self) -> None:
+        self._pending_reason = (
+            f"Completed outward leg ({self.cfg.swim_duration_sec:.1f} s); braking before CW 180° turn"
+        )
+
+    def on_enter_turn_180_cw(self) -> None:
+        self.turned_deg = 0.0
+        self._pending_reason = (
+            f"Starting clockwise 180° turn ({self.start_yaw_deg:+.1f}° -> {self.return_yaw_deg:+.1f}° "
+            f"@ {self.cfg.turn_rate_dps:.1f} °/s)"
+        )
+
+    def on_enter_swim_back(self) -> None:
+        ret_dur = self.cfg.effective_return_duration()
+        ret_thr = self.cfg.effective_return_surge()
+        self._pending_reason = (
+            f"180° CW turn settled at yaw={self._tel.yaw_deg:+.1f}° (target={self.return_yaw_deg:+.1f}°); "
+            f"swimming back @ surge={ret_thr:+.1f} for {ret_dur:.1f} s"
+        )
+
+    def on_enter_hold_position_depth(self) -> None:
+        ret_dur = self.cfg.effective_return_duration()
+        hold_msg = (
+            "indefinitely (Ctrl-C to exit)"
+            if self.cfg.hold_duration_sec <= 0.0
+            else f"for {self.cfg.hold_duration_sec:.1f} s"
+        )
+        self._pending_reason = (
+            f"Completed return leg ({ret_dur:.1f} s); holding depth={self.cfg.target_depth_m:.2f} m "
+            f"& yaw={self.return_yaw_deg:+.1f}° {hold_msg}"
+        )
+
+    def on_enter_complete(self) -> None:
+        self._pending_reason = (
+            f"Hold completed ({self.cfg.hold_duration_sec:.1f} s); resetting thrusters safely"
+        )
+
+    def on_enter_aborted(self, source: State) -> None:
+        if not self.abort_reason:
+            if source == self.dive:
+                self.abort_reason = (
+                    f"Dive timeout after {self.cfg.dive_timeout_sec:.1f} s "
+                    f"(depth={self._tel.depth_m:.2f} m, target={self.cfg.target_depth_m:.2f} m)"
+                )
+            elif source == self.turn_180_cw:
+                self.abort_reason = (
+                    f"180° CW turn timeout after {self.cfg.turn_timeout_sec:.1f} s "
+                    f"(yaw={self._tel.yaw_deg:+.1f}°, target={self.return_yaw_deg:+.1f}°)"
+                )
+        self._pending_reason = self.abort_reason or "Aborted"
+
+    def after_transition(self, source: State, target: State) -> None:
+        if source == target:
+            return
+        self.state_enter_sec = self._now_sec
+        self._settle_since_sec = None
+        level = "ERROR" if target == self.aborted else "INFO"
+        tag = "ABORT" if target == self.aborted else "STATE"
+        self._events.append((
+            level,
+            f"[t=+{self.mission_elapsed(self._now_sec):6.1f}s] {tag} "
+            f"{source.name} -> {target.name} | {self._pending_reason}",
+        ))
+        self._pending_reason = ""
+
+    # ── Output builder per active state
+    def _build_output(self) -> MissionOutput:
+        st = self.state
+        if st in (self.complete, self.aborted):
+            return MissionOutput(
+                state=st,
+                closed_loop_dofs=(),
+                surge_thrust=0.0,
+                sway_thrust=0.0,
+                safe_stop=True,
+                final_turn_yaw_deg=self.return_yaw_deg,
+                events=self._events,
+            )
+        if st == self.wait_for_sensors:
+            return MissionOutput(
+                state=st,
+                closed_loop_dofs=(),
+                targets=self._targets_for(self._tel.depth_m, self.start_yaw_deg),
+                final_turn_yaw_deg=self.return_yaw_deg,
+                events=self._events,
+            )
+        if st in (self.arm_and_stabilize, self.dive, self.settle_before_turn):
+            return MissionOutput(
+                state=st,
+                closed_loop_dofs=CLOSED_LOOP_DOFS,
+                surge_thrust=0.0,
+                targets=self._targets_for(self.cfg.target_depth_m, self.start_yaw_deg),
+                final_turn_yaw_deg=self.return_yaw_deg,
+                events=self._events,
+            )
+        if st == self.swim_out:
+            return MissionOutput(
+                state=st,
+                closed_loop_dofs=CLOSED_LOOP_DOFS,
+                surge_thrust=self.cfg.surge_thrust,
+                targets=self._targets_for(self.cfg.target_depth_m, self.start_yaw_deg),
+                final_turn_yaw_deg=self.return_yaw_deg,
+                events=self._events,
+            )
+        if st == self.turn_180_cw:
+            slewed_yaw = wrap_deg_180(self.start_yaw_deg + self.cfg.cw_sign * self.turned_deg)
+            return MissionOutput(
+                state=st,
+                closed_loop_dofs=CLOSED_LOOP_DOFS,
+                surge_thrust=0.0,
+                targets=self._targets_for(self.cfg.target_depth_m, slewed_yaw),
+                turn_progress_deg=self.turned_deg,
+                final_turn_yaw_deg=self.return_yaw_deg,
+                events=self._events,
+            )
+        if st == self.swim_back:
+            return MissionOutput(
+                state=st,
+                closed_loop_dofs=CLOSED_LOOP_DOFS,
+                surge_thrust=self.cfg.effective_return_surge(),
+                targets=self._targets_for(self.cfg.target_depth_m, self.return_yaw_deg),
+                final_turn_yaw_deg=self.return_yaw_deg,
+                events=self._events,
+            )
+        # hold_position_depth
+        return MissionOutput(
+            state=st,
+            closed_loop_dofs=CLOSED_LOOP_DOFS,
+            surge_thrust=0.0,
+            targets=self._targets_for(self.cfg.target_depth_m, self.return_yaw_deg),
+            final_turn_yaw_deg=self.return_yaw_deg,
+            events=self._events,
+        )
+
     def step(self, tel: TelemetrySnapshot, now_sec: float) -> MissionOutput:
         if self.mission_start_sec is None:
             self.mission_start_sec = now_sec
@@ -240,257 +453,37 @@ class MissionStateMachine:
         dt = 0.0 if self._last_step_sec is None else max(0.0, now_sec - self._last_step_sec)
         self._last_step_sec = now_sec
 
-        events: list[tuple[str, str]] = []
+        self._tel = tel
+        self._now_sec = now_sec
+        self._dt = dt
+        self._events = []
 
-        if self.state in (MissionState.COMPLETE, MissionState.ABORTED):
-            return MissionOutput(
-                state=self.state,
-                closed_loop_dofs=(),
-                surge_thrust=0.0,
-                sway_thrust=0.0,
-                safe_stop=True,
-                final_turn_yaw_deg=self.return_yaw_deg,
-                events=events,
-            )
+        if self.state.final:
+            return self._build_output()
 
-        # Telemetry freshness watchdog once sensors have streamed
-        if self.state != MissionState.WAIT_FOR_SENSORS:
+        # Telemetry freshness watchdog once sensors have started streaming
+        if not self.wait_for_sensors.is_active:
             age = max(0.0, now_sec - tel.last_stamp_sec)
             if age > self.cfg.sensor_stale_abort_sec:
-                self._abort(now_sec, f"Sensor telemetry lost for {age:.2f} s", events)
-                return MissionOutput(
-                    state=self.state,
-                    closed_loop_dofs=(),
-                    safe_stop=True,
-                    final_turn_yaw_deg=self.return_yaw_deg,
-                    events=events,
-                )
+                self.abort_reason = f"Sensor telemetry lost for {age:.2f} s"
+                self.abort_mission()
+                return self._build_output()
             if age > self.cfg.sensor_stale_warn_sec:
                 if not self._stale_warned:
-                    events.append(("WARN", f"[t=+{self.mission_elapsed(now_sec):6.1f}s] SensorData stale ({age:.2f} s)"))
+                    self._events.append((
+                        "WARN",
+                        f"[t=+{self.mission_elapsed(now_sec):6.1f}s] SensorData stale ({age:.2f} s)",
+                    ))
                     self._stale_warned = True
             else:
                 self._stale_warned = False
 
-        if self.state == MissionState.WAIT_FOR_SENSORS:
-            if tel.sample_count >= 1 and tel.last_stamp_sec >= 0.0:
-                self.start_yaw_deg = wrap_deg_180(tel.yaw_deg)
-                self.return_yaw_deg = wrap_deg_180(self.start_yaw_deg + self.cfg.cw_sign * 180.0)
-                self._transition(
-                    MissionState.ARM_AND_STABILIZE,
-                    now_sec,
-                    (f"Sensors live (depth={tel.depth_m:.2f} m, yaw={self.start_yaw_deg:+.1f}°, "
-                     f"roll={tel.roll_deg:+.1f}°, pitch={tel.pitch_deg:+.1f}°); "
-                     f"planned return yaw={self.return_yaw_deg:+.1f}°"),
-                    events,
-                )
-            return MissionOutput(
-                state=self.state,
-                closed_loop_dofs=(),
-                targets=self._targets_for(tel.depth_m, self.start_yaw_deg),
-                final_turn_yaw_deg=self.return_yaw_deg,
-                events=events,
-            )
-
-        if self.state == MissionState.ARM_AND_STABILIZE:
-            if self.state_elapsed(now_sec) >= self.cfg.arm_settle_sec:
-                self._transition(
-                    MissionState.DIVE,
-                    now_sec,
-                    (f"Closed-loop stabilized (HEAVE/ROLL/PITCH/YAW); "
-                     f"diving to {self.cfg.target_depth_m:.2f} m at yaw={self.start_yaw_deg:+.1f}°"),
-                    events,
-                )
-            return MissionOutput(
-                state=self.state,
-                closed_loop_dofs=CLOSED_LOOP_DOFS,
-                targets=self._targets_for(self.cfg.target_depth_m, self.start_yaw_deg),
-                final_turn_yaw_deg=self.return_yaw_deg,
-                events=events,
-            )
-
-        if self.state == MissionState.DIVE:
-            depth_err = abs(self.cfg.target_depth_m - tel.depth_m)
-            if self._check_settled(depth_err <= self.cfg.depth_tolerance_m, now_sec, self.cfg.dive_settle_sec):
-                self._transition(
-                    MissionState.SWIM_OUT,
-                    now_sec,
-                    (f"Depth settled at {tel.depth_m:.2f} m (err {self.cfg.target_depth_m - tel.depth_m:+.2f} m); "
-                     f"swimming forward @ surge={self.cfg.surge_thrust:+.1f} for {self.cfg.swim_duration_sec:.1f} s"),
-                    events,
-                )
-                return MissionOutput(
-                    state=self.state,
-                    closed_loop_dofs=CLOSED_LOOP_DOFS,
-                    surge_thrust=self.cfg.surge_thrust,
-                    targets=self._targets_for(self.cfg.target_depth_m, self.start_yaw_deg),
-                    final_turn_yaw_deg=self.return_yaw_deg,
-                    events=events,
-                )
-            if self.state_elapsed(now_sec) > self.cfg.dive_timeout_sec:
-                self._abort(
-                    now_sec,
-                    (f"Dive timeout after {self.cfg.dive_timeout_sec:.1f} s "
-                     f"(depth={tel.depth_m:.2f} m, target={self.cfg.target_depth_m:.2f} m)"),
-                    events,
-                )
-                return MissionOutput(state=self.state, closed_loop_dofs=(), safe_stop=True, events=events)
-
-            return MissionOutput(
-                state=self.state,
-                closed_loop_dofs=CLOSED_LOOP_DOFS,
-                targets=self._targets_for(self.cfg.target_depth_m, self.start_yaw_deg),
-                final_turn_yaw_deg=self.return_yaw_deg,
-                events=events,
-            )
-
-        if self.state == MissionState.SWIM_OUT:
-            if self.state_elapsed(now_sec) >= self.cfg.swim_duration_sec:
-                self._transition(
-                    MissionState.SETTLE_BEFORE_TURN,
-                    now_sec,
-                    f"Completed outward leg ({self.cfg.swim_duration_sec:.1f} s); braking before CW 180° turn",
-                    events,
-                )
-                return MissionOutput(
-                    state=self.state,
-                    closed_loop_dofs=CLOSED_LOOP_DOFS,
-                    surge_thrust=0.0,
-                    targets=self._targets_for(self.cfg.target_depth_m, self.start_yaw_deg),
-                    final_turn_yaw_deg=self.return_yaw_deg,
-                    events=events,
-                )
-            return MissionOutput(
-                state=self.state,
-                closed_loop_dofs=CLOSED_LOOP_DOFS,
-                surge_thrust=self.cfg.surge_thrust,
-                targets=self._targets_for(self.cfg.target_depth_m, self.start_yaw_deg),
-                final_turn_yaw_deg=self.return_yaw_deg,
-                events=events,
-            )
-
-        if self.state == MissionState.SETTLE_BEFORE_TURN:
-            if self.state_elapsed(now_sec) >= self.cfg.pre_turn_settle_sec:
-                self.turned_deg = 0.0
-                self._transition(
-                    MissionState.TURN_180_CW,
-                    now_sec,
-                    (f"Starting clockwise 180° turn ({self.start_yaw_deg:+.1f}° -> {self.return_yaw_deg:+.1f}° "
-                     f"@ {self.cfg.turn_rate_dps:.1f} °/s)"),
-                    events,
-                )
-            return MissionOutput(
-                state=self.state,
-                closed_loop_dofs=CLOSED_LOOP_DOFS,
-                surge_thrust=0.0,
-                targets=self._targets_for(self.cfg.target_depth_m, self.start_yaw_deg),
-                final_turn_yaw_deg=self.return_yaw_deg,
-                events=events,
-            )
-
-        if self.state == MissionState.TURN_180_CW:
+        # Advance turn slew prior to evaluating turn_settled guard on this tick
+        if self.turn_180_cw.is_active:
             self.turned_deg = min(180.0, self.turned_deg + abs(self.cfg.turn_rate_dps) * dt)
-            slewed_yaw = wrap_deg_180(self.start_yaw_deg + self.cfg.cw_sign * self.turned_deg)
-            yaw_err = abs(angular_error_deg(self.return_yaw_deg, tel.yaw_deg))
-            ramp_done = self.turned_deg >= 180.0 - 1e-3
 
-            if self._check_settled(ramp_done and yaw_err <= self.cfg.yaw_tolerance_deg, now_sec, self.cfg.turn_settle_sec):
-                ret_dur = self.cfg.effective_return_duration()
-                ret_thr = self.cfg.effective_return_surge()
-                self._transition(
-                    MissionState.SWIM_BACK,
-                    now_sec,
-                    (f"180° CW turn settled at yaw={tel.yaw_deg:+.1f}° (target={self.return_yaw_deg:+.1f}°); "
-                     f"swimming back @ surge={ret_thr:+.1f} for {ret_dur:.1f} s"),
-                    events,
-                )
-                return MissionOutput(
-                    state=self.state,
-                    closed_loop_dofs=CLOSED_LOOP_DOFS,
-                    surge_thrust=ret_thr,
-                    targets=self._targets_for(self.cfg.target_depth_m, self.return_yaw_deg),
-                    turn_progress_deg=180.0,
-                    final_turn_yaw_deg=self.return_yaw_deg,
-                    events=events,
-                )
-
-            if self.state_elapsed(now_sec) > self.cfg.turn_timeout_sec:
-                self._abort(
-                    now_sec,
-                    (f"180° CW turn timeout after {self.cfg.turn_timeout_sec:.1f} s "
-                     f"(yaw={tel.yaw_deg:+.1f}°, target={self.return_yaw_deg:+.1f}°)"),
-                    events,
-                )
-                return MissionOutput(state=self.state, closed_loop_dofs=(), safe_stop=True, events=events)
-
-            return MissionOutput(
-                state=self.state,
-                closed_loop_dofs=CLOSED_LOOP_DOFS,
-                surge_thrust=0.0,
-                targets=self._targets_for(self.cfg.target_depth_m, slewed_yaw),
-                turn_progress_deg=self.turned_deg,
-                final_turn_yaw_deg=self.return_yaw_deg,
-                events=events,
-            )
-
-        if self.state == MissionState.SWIM_BACK:
-            ret_dur = self.cfg.effective_return_duration()
-            ret_thr = self.cfg.effective_return_surge()
-            if self.state_elapsed(now_sec) >= ret_dur:
-                hold_msg = (
-                    "indefinitely (Ctrl-C to exit)"
-                    if self.cfg.hold_duration_sec <= 0.0
-                    else f"for {self.cfg.hold_duration_sec:.1f} s"
-                )
-                self._transition(
-                    MissionState.HOLD_POSITION_DEPTH,
-                    now_sec,
-                    (f"Completed return leg ({ret_dur:.1f} s); holding depth={self.cfg.target_depth_m:.2f} m "
-                     f"& yaw={self.return_yaw_deg:+.1f}° {hold_msg}"),
-                    events,
-                )
-                return MissionOutput(
-                    state=self.state,
-                    closed_loop_dofs=CLOSED_LOOP_DOFS,
-                    surge_thrust=0.0,
-                    targets=self._targets_for(self.cfg.target_depth_m, self.return_yaw_deg),
-                    final_turn_yaw_deg=self.return_yaw_deg,
-                    events=events,
-                )
-            return MissionOutput(
-                state=self.state,
-                closed_loop_dofs=CLOSED_LOOP_DOFS,
-                surge_thrust=ret_thr,
-                targets=self._targets_for(self.cfg.target_depth_m, self.return_yaw_deg),
-                final_turn_yaw_deg=self.return_yaw_deg,
-                events=events,
-            )
-
-        if self.state == MissionState.HOLD_POSITION_DEPTH:
-            if self.cfg.hold_duration_sec > 0.0 and self.state_elapsed(now_sec) >= self.cfg.hold_duration_sec:
-                self._transition(
-                    MissionState.COMPLETE,
-                    now_sec,
-                    f"Hold completed ({self.cfg.hold_duration_sec:.1f} s); resetting thrusters safely",
-                    events,
-                )
-                return MissionOutput(
-                    state=self.state,
-                    closed_loop_dofs=(),
-                    safe_stop=True,
-                    final_turn_yaw_deg=self.return_yaw_deg,
-                    events=events,
-                )
-            return MissionOutput(
-                state=self.state,
-                closed_loop_dofs=CLOSED_LOOP_DOFS,
-                surge_thrust=0.0,
-                targets=self._targets_for(self.cfg.target_depth_m, self.return_yaw_deg),
-                final_turn_yaw_deg=self.return_yaw_deg,
-                events=events,
-            )
-
-        return MissionOutput(state=self.state, closed_loop_dofs=(), safe_stop=True, events=events)
+        self.tick()
+        return self._build_output()
 
 
 class MissionSMNode(Node):
@@ -517,6 +510,7 @@ class MissionSMNode(Node):
         self._configured_dofs = False
         self._last_log_sec = -1e9
         self._stopped = False
+        self.done = False
 
         sensor_qos = QoSProfile(
             depth=10,
@@ -551,7 +545,7 @@ class MissionSMNode(Node):
 
     def _log_banner(self) -> None:
         self.get_logger().info("=" * 72)
-        self.get_logger().info("pecka_tvmc Autonomous State-Machine Mission")
+        self.get_logger().info("pecka_tvmc Autonomous State-Machine Mission (python-statemachine)")
         self.get_logger().info(
             f"Config: depth={self.cfg.target_depth_m:.2f}m (±{self.cfg.depth_tolerance_m:.2f}m) | "
             f"surge={self.cfg.surge_thrust:+.1f} for {self.cfg.swim_duration_sec:.1f}s | "
@@ -600,6 +594,7 @@ class MissionSMNode(Node):
                                 double_value=float(sect[field]),
                             ),
                         ))
+
         def _apply_modes() -> None:
             for dof in CLOSED_LOOP_DOFS:
                 self._cli_mode.call_async(SetControlMode.Request(
@@ -639,11 +634,11 @@ class MissionSMNode(Node):
         yaw_err = angular_error_deg(yaw_tgt, self.tel.yaw_deg)
 
         phase_info = f"t_state={t_st:5.1f}s"
-        if out.state == MissionState.SWIM_OUT:
+        if out.state == MissionStateMachine.swim_out:
             phase_info = f"leg={t_st:4.1f}/{self.cfg.swim_duration_sec:.1f}s"
-        elif out.state == MissionState.SWIM_BACK:
+        elif out.state == MissionStateMachine.swim_back:
             phase_info = f"leg={t_st:4.1f}/{self.cfg.effective_return_duration():.1f}s"
-        elif out.state == MissionState.TURN_180_CW:
+        elif out.state == MissionStateMachine.turn_180_cw:
             rem = angular_error_deg(out.final_turn_yaw_deg, self.tel.yaw_deg)
             phase_info = f"turn={out.turn_progress_deg:5.1f}/180° rem={rem:+.1f}°"
 
@@ -677,14 +672,14 @@ class MissionSMNode(Node):
 
         self._publish_output(out)
 
-        if out.state in (MissionState.COMPLETE, MissionState.ABORTED):
+        if out.state.final:
             self._log_summary(now_sec)
             self._timer.cancel()
-            rclpy.shutdown()
+            self.done = True
             return
 
         if now_sec - self._last_log_sec >= self.log_interval_sec:
-            if out.state == MissionState.WAIT_FOR_SENSORS:
+            if out.state == MissionStateMachine.wait_for_sensors:
                 self.get_logger().info(
                     f"[t=+{self.sm.mission_elapsed(now_sec):6.1f}s] [WAIT_FOR_SENSORS   ] "
                     f"samples={self.tel.sample_count} — waiting for /pecka_tvmc/sensor_data"
@@ -770,14 +765,14 @@ def main(argv: "list[str] | None" = None) -> None:
     def _on_signal(_sig, _frame):
         node.get_logger().warn("Interrupt received — halting thrusters safely...")
         node.safe_stop()
-        if rclpy.ok():
-            rclpy.shutdown()
+        node.done = True
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
 
     try:
-        rclpy.spin(node)
+        while rclpy.ok() and not node.done:
+            rclpy.spin_once(node, timeout_sec=0.05)
     except KeyboardInterrupt:
         pass
     finally:
@@ -789,4 +784,3 @@ def main(argv: "list[str] | None" = None) -> None:
 
 if __name__ == "__main__":
     main()
-
