@@ -248,6 +248,12 @@ ros2 run pecka_tvmc mission_sm.py --depth 0.50 --surge-thrust 35.0 --swim-time 6
 ```
 Common options: `--depth-tol`, `--turn-rate`, `--cw-sign` (`+1` NED / `-1` ENU), `--hold-time` (`0` holds until Ctrl-C), `--no-load-pid-yaml`.
 
+### `timed_run.py`
+Simple timed run using `python-statemachine` (`HEAVE_HOLD_INIT` → `SURGE_1` (10 s) → `YAW_TURN` (2 s) → `SURGE_2` (6 s) → `HOLD_HEAVE`), keeping Heave PID active while executing open-loop Surge/Yaw legs. Timings and thrusts can be edited at the top of [scripts/timed_run.py](scripts/timed_run.py) or via CLI flags:
+```bash
+ros2 run pecka_tvmc timed_run.py --depth 0.22 --surge1-time 10 --yaw-time 2 --surge2-time 6
+```
+
 ---
 
 ## Live PID tuning

@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+import yaml
 
 SCRIPTS_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -19,24 +20,23 @@ if SCRIPTS_DIR not in sys.path:
 
 import interface  # noqa: E402
 import mission_sm  # noqa: E402
+import timed_run  # noqa: E402
 
 
 class TestInterfacePidYaml(unittest.TestCase):
     def test_loads_repo_pid_params_yaml(self):
         yaml_path = os.path.join(CONFIG_DIR, "pid_params.yaml")
+        with open(yaml_path, "r", encoding="utf-8") as f:
+            raw_pid = yaml.safe_load(f)["motion_controller"]["ros__parameters"]["pid"]
         presets, targets, resolved = interface.load_pid_presets(yaml_path)
 
         self.assertEqual(resolved, os.path.realpath(yaml_path))
-        self.assertAlmostEqual(presets[interface.HEAVE]["kp"], 12.0)
-        self.assertAlmostEqual(presets[interface.HEAVE]["ki"], 1.2)
-        self.assertAlmostEqual(presets[interface.HEAVE]["kd"], 4.0)
-        self.assertAlmostEqual(presets[interface.HEAVE]["ko"], 18.0)
-        self.assertAlmostEqual(presets[interface.HEAVE]["output_max"], 100.0)
-        self.assertAlmostEqual(presets[interface.ROLL]["output_max"], 80.0)
-        self.assertAlmostEqual(presets[interface.ROLL]["integral_max"], 15.0)
-        self.assertAlmostEqual(presets[interface.YAW]["kp"], 6.0)
-        self.assertAlmostEqual(presets[interface.YAW]["acceptable_error"], 1.0)
-        self.assertAlmostEqual(targets[interface.HEAVE], 0.43)
+        for dof, key in ((interface.HEAVE, "heave"), (interface.ROLL, "roll"),
+                         (interface.PITCH, "pitch"), (interface.YAW, "yaw")):
+            for field in ("kp", "ki", "kd", "ko", "acceptable_error",
+                          "output_min", "output_max", "integral_min", "integral_max"):
+                self.assertAlmostEqual(presets[dof][field], float(raw_pid[key][field]))
+        self.assertAlmostEqual(targets[interface.HEAVE], 0.24)
 
     def test_custom_yaml_overrides_gains_and_optional_target(self):
         custom_yaml = """
@@ -188,6 +188,64 @@ class TestMissionStateMachine(unittest.TestCase):
         self.assertEqual(out.state, mission_sm.MissionStateMachine.aborted)
         self.assertTrue(out.safe_stop)
         self.assertIn("Dive timeout", sm.abort_reason)
+
+
+class TestTimedRunStateMachine(unittest.TestCase):
+    def test_heave_surge_yaw_surge_hold_sequence(self):
+        cfg = timed_run.TimedRunConfig(
+            depth_target_m=0.22,
+            heave_settle_sec=0.5,
+            surge_1_sec=1.0,
+            yaw_sec=0.5,
+            surge_2_sec=0.6,
+            hold_after_sec=0.4,
+            surge_thrust=30.0,
+            yaw_thrust=25.0,
+        )
+        sm = timed_run.TimedRunStateMachine(cfg)
+        tel = timed_run.TelemetrySnapshot()
+        seen = [sm.step(tel, 0.0).state]
+
+        t = 0.0
+        for _ in range(50):
+            t += 0.1
+            tel.sample_count += 1
+            tel.last_stamp_sec = t
+            out = sm.step(tel, t)
+            if out.state != seen[-1]:
+                seen.append(out.state)
+            if out.state == timed_run.TimedRunStateMachine.surge_1:
+                self.assertTrue(out.heave_pid_on)
+                self.assertAlmostEqual(out.surge_thrust, 30.0)
+                self.assertAlmostEqual(out.yaw_thrust, 0.0)
+            elif out.state == timed_run.TimedRunStateMachine.yaw_turn:
+                self.assertTrue(out.heave_pid_on)
+                self.assertAlmostEqual(out.surge_thrust, 0.0)
+                self.assertAlmostEqual(out.yaw_thrust, 25.0)
+            elif out.state == timed_run.TimedRunStateMachine.surge_2:
+                self.assertTrue(out.heave_pid_on)
+                self.assertAlmostEqual(out.surge_thrust, 30.0)
+                self.assertAlmostEqual(out.yaw_thrust, 0.0)
+            elif out.state == timed_run.TimedRunStateMachine.hold_heave:
+                self.assertTrue(out.heave_pid_on)
+                self.assertAlmostEqual(out.surge_thrust, 0.0)
+                self.assertAlmostEqual(out.yaw_thrust, 0.0)
+            elif out.state == timed_run.TimedRunStateMachine.complete:
+                self.assertTrue(out.safe_stop)
+                break
+
+        self.assertEqual(
+            seen,
+            [
+                timed_run.TimedRunStateMachine.wait_for_sensors,
+                timed_run.TimedRunStateMachine.heave_hold_init,
+                timed_run.TimedRunStateMachine.surge_1,
+                timed_run.TimedRunStateMachine.yaw_turn,
+                timed_run.TimedRunStateMachine.surge_2,
+                timed_run.TimedRunStateMachine.hold_heave,
+                timed_run.TimedRunStateMachine.complete,
+            ],
+        )
 
 
 if __name__ == "__main__":

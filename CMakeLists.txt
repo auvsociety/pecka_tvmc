@@ -124,6 +124,7 @@ install(PROGRAMS
   scripts/pid_tuner.py
   scripts/interface.py
   scripts/mission_sm.py
+  scripts/timed_run.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

@@ -21,16 +21,16 @@ motion_controller:
       # Tune procedure: hold vehicle at target depth, note steady-state PID
       # output, set that value as ko, then re-zero the integrator.
       heave:
-        kp: 500.0
-        ki: 0.0
-        kd: 55.0
-        ko: 0.02          # ← tune per vehicle (steady depth-hold trim)
+        kp: 200.0
+        ki: 10.0
+        kd: 45.0
+        ko: 35.0          # measured from hover trim (~14% thruster @ 0.4 vector)
         acceptable_error: 0.03   # metres
         derivative_n: 10.0
         output_min: -100.0
         output_max:  100.0
-        integral_min: -30.0
-        integral_max:  30.0
+        integral_min: -15.0
+        integral_max:  15.0
 
       # ── ROLL ──────────────────────────────────────────────────────────────
       roll:
@@ -60,9 +60,9 @@ motion_controller:
 
       # ── YAW (heading) — angular wraparound active ─────────────────────────
       yaw:
-        kp: 200.0
-        ki: 0.0
-        kd: -100.0
+        kp: 4.0
+        ki: 0.1
+        kd: 0.8           # MUST stay same sign as kp (C++ already applies -kd*dmeas/dt)
         ko: 0.0
         acceptable_error: 1.0    # degrees
         derivative_n: 10.0
