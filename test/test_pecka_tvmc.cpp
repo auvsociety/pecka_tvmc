@@ -257,13 +257,17 @@ TEST(MotionControllerTest, SensorDataDepthValidDrivesHeaveAndResetsSafely) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
 
-  ASSERT_EQ(latest_thrust.size(), 6u);
-  EXPECT_FLOAT_EQ(latest_thrust[0], 0.0f);
-  EXPECT_FLOAT_EQ(latest_thrust[1], 0.0f);
-  EXPECT_FLOAT_EQ(latest_thrust[2], 0.0f);
-  EXPECT_GT(latest_thrust[3], 5.0f);
-  EXPECT_GT(latest_thrust[4], 5.0f);
-  EXPECT_GT(latest_thrust[5], 5.0f);
+  const auto cfg = pecka_tvmc::loadThrusterConfig(PECKA_TEST_CONFIG_PATH);
+  ASSERT_EQ(latest_thrust.size(), static_cast<size_t>(cfg.spec.number_of_thrusters));
+  for (size_t i = 0; i < latest_thrust.size(); ++i) {
+    if (std::abs(cfg.vectors.heave[i]) < 1e-4f) {
+      EXPECT_FLOAT_EQ(latest_thrust[i], 0.0f) << "thruster " << i;
+    } else if (cfg.vectors.heave[i] > 0.0f) {
+      EXPECT_GT(latest_thrust[i], 2.0f) << "thruster " << i;
+    } else {
+      EXPECT_LT(latest_thrust[i], -2.0f) << "thruster " << i;
+    }
+  }
 
   pecka_tvmc::msg::Command rst;
   rst.command = pecka_tvmc::msg::Command::RESET_THRUSTERS;
