@@ -7,24 +7,16 @@
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
-#include "sensor_msgs/msg/imu.hpp"
-#include "std_msgs/msg/float32_multi_array.hpp"
-#include "std_msgs/msg/int32_multi_array.hpp"
 
 #include "pecka_tvmc/pid_controller.hpp"
 #include "pecka_tvmc/thruster_config.hpp"
 
 #include "pecka_tvmc/msg/command.hpp"
-#include "pecka_tvmc/msg/control_mode.hpp"
-#include "pecka_tvmc/msg/current_point.hpp"
 #include "pecka_tvmc/msg/do_f.hpp"
-#include "pecka_tvmc/msg/pid_constants.hpp"
-#include "pecka_tvmc/msg/pid_limits.hpp"
 #include "pecka_tvmc/msg/sensor_data.hpp"
 #include "pecka_tvmc/msg/target_point.hpp"
 #include "pecka_tvmc/msg/thrust.hpp"
 #include "pecka_tvmc/msg/thrust_vector.hpp"
-#include "pecka_tvmc/srv/get_pid_constants.hpp"
 #include "pecka_tvmc/srv/set_control_mode.hpp"
 
 namespace pecka_tvmc {
@@ -56,23 +48,15 @@ class MotionControllerNode : public rclcpp::Node {
   void setpointWatchdogCb();
 
   // Subscription callbacks
-  void imuCb(sensor_msgs::msg::Imu::SharedPtr msg);
   void sensorDataCb(pecka_tvmc::msg::SensorData::SharedPtr msg);
   void commandCb(pecka_tvmc::msg::Command::SharedPtr msg);
-  void controlModeCb(pecka_tvmc::msg::ControlMode::SharedPtr msg);
-  void currentPointCb(pecka_tvmc::msg::CurrentPoint::SharedPtr msg);
   void targetPointCb(pecka_tvmc::msg::TargetPoint::SharedPtr msg);
   void thrustCb(pecka_tvmc::msg::Thrust::SharedPtr msg);
-  void pidConstantsCb(pecka_tvmc::msg::PidConstants::SharedPtr msg);
-  void pidLimitsCb(pecka_tvmc::msg::PidLimits::SharedPtr msg);
 
   // Service handlers
   void handleSetControlMode(
       pecka_tvmc::srv::SetControlMode::Request::SharedPtr req,
       pecka_tvmc::srv::SetControlMode::Response::SharedPtr resp);
-  void handleGetPidConstants(
-      pecka_tvmc::srv::GetPidConstants::Request::SharedPtr req,
-      pecka_tvmc::srv::GetPidConstants::Response::SharedPtr resp);
 
   // Parameter live-update
   rcl_interfaces::msg::SetParametersResult
@@ -103,7 +87,6 @@ class MotionControllerNode : public rclcpp::Node {
   rclcpp::Time      last_sp_t_;
   double            imu_timeout_s_{0.5};
   double            sp_timeout_s_{2.0};
-  bool              feed_heave_from_sd_{false};
 
   // QoS
   rclcpp::QoS sensor_qos_{rclcpp::QoS(10)
@@ -111,23 +94,16 @@ class MotionControllerNode : public rclcpp::Node {
   rclcpp::QoS cmd_qos_{rclcpp::QoS(50).reliable()};
 
   // Subscribers
-  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr          sub_imu_;
-  rclcpp::Subscription<pecka_tvmc::msg::SensorData>::SharedPtr    sub_sd_;
-  rclcpp::Subscription<pecka_tvmc::msg::Command>::SharedPtr       sub_cmd_;
-  rclcpp::Subscription<pecka_tvmc::msg::ControlMode>::SharedPtr   sub_mode_;
-  rclcpp::Subscription<pecka_tvmc::msg::CurrentPoint>::SharedPtr  sub_cur_;
-  rclcpp::Subscription<pecka_tvmc::msg::TargetPoint>::SharedPtr   sub_tgt_;
-  rclcpp::Subscription<pecka_tvmc::msg::Thrust>::SharedPtr        sub_thr_;
-  rclcpp::Subscription<pecka_tvmc::msg::PidConstants>::SharedPtr  sub_pid_k_;
-  rclcpp::Subscription<pecka_tvmc::msg::PidLimits>::SharedPtr     sub_pid_l_;
+  rclcpp::Subscription<pecka_tvmc::msg::SensorData>::SharedPtr  sub_sd_;
+  rclcpp::Subscription<pecka_tvmc::msg::Command>::SharedPtr     sub_cmd_;
+  rclcpp::Subscription<pecka_tvmc::msg::TargetPoint>::SharedPtr sub_tgt_;
+  rclcpp::Subscription<pecka_tvmc::msg::Thrust>::SharedPtr      sub_thr_;
 
-  // Publishers
-  rclcpp::Publisher<pecka_tvmc::msg::ThrustVector>::SharedPtr     pub_tv_;
-  rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr  pub_raw_;
+  // Publisher
+  rclcpp::Publisher<pecka_tvmc::msg::ThrustVector>::SharedPtr   pub_tv_;
 
-  // Services
-  rclcpp::Service<pecka_tvmc::srv::SetControlMode>::SharedPtr   svc_mode_;
-  rclcpp::Service<pecka_tvmc::srv::GetPidConstants>::SharedPtr  svc_pid_;
+  // Service
+  rclcpp::Service<pecka_tvmc::srv::SetControlMode>::SharedPtr svc_mode_;
 
   // Timers
   rclcpp::TimerBase::SharedPtr timer_ctrl_;

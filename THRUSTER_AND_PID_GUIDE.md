@@ -10,9 +10,9 @@ Step-by-step field guide for verifying thruster wiring, configuring `config/conf
 - **Never run `thruster_test.py` and `pecka_tvmc.launch.py` simultaneously** — both publish to `/control/pwm`.
 - **Emergency stop**: Pressing `r` in `thruster_test.py` / `interface.py`, `z` in `pid_tuner.py`, or killing the micro-ROS / controller node commands `1500 µs` neutral. Keep a physical ESC power cut-off switch within reach during in-water tests.
 - **Watchdog behavior**:
-  - `MotionControllerNode` starts in **safe state** (`0` thrust) until both IMU (`/imu/data` or `/pecka_tvmc/sensor_data`) and a setpoint (`target_point` or `thrust`) arrive.
-  - If IMU stops for `> imu_timeout_sec` (default `0.5 s`) or setpoints stop for `> setpoint_timeout_sec` (default `2.0 s`), thrusters return to `1500 µs`.
-  - `PwmBridgeNode` also reverts `/control/pwm` to `1500 µs` if `pecka_tvmc/thrust_raw` goes silent for `> thrust_timeout_sec` (`0.5 s`) while non-zero.
+  - `MotionControllerNode` starts in **safe state** (`0` thrust) until both `/pecka_tvmc/sensor_data` and a setpoint (`target_point`, `thrust_cmd`, or `set_control_mode`) arrive.
+  - If SensorData stops for `> imu_timeout_sec` (default `0.5 s`) or setpoints stop for `> setpoint_timeout_sec` (default `2.0 s`), thrusters return to `1500 µs`.
+  - `PwmBridgeNode` also reverts `/control/pwm` to `1500 µs` if `/pecka_tvmc/thrust` goes silent for `> thrust_timeout_sec` (`0.5 s`) while non-zero.
 
 ---
 
@@ -174,7 +174,7 @@ Tune **one DoF at a time** (keep all other DoFs in `OPEN_LOOP` first):
 2. **Yaw** (heading hold):
    - Set target (`t`) near current heading, enable (`s`), and tune `kp → kd → small ki`.
    - Command a `+30°` step and a cross-180° step (`175° → -175°`) to verify shortest-path turn and smooth damping.
-3. **Heave** (depth hold — requires `/sensors/depth` (`std_msgs/Float32`) feeding `ImuBridgeNode` or a depth node publishing `DoF::HEAVE` to `pecka_tvmc/control/current_point`):
+3. **Heave** (depth hold — requires `/sensors/depth` (`std_msgs/Float32`) feeding `ImuBridgeNode`, which sets `SensorData.depth_valid = true`):
    - First tune **`ko` (buoyancy trim)** with `kp = ki = kd = 0` until the vehicle hovers neutrally without drifting up or down.
    - Then set `target` (`t`) to desired depth (`m`) and tune `kp → kd → small ki`.
 
@@ -198,6 +198,6 @@ Tune **one DoF at a time** (keep all other DoFs in `OPEN_LOOP` first):
 | `ros2 topic echo /pecka_tvmc/sensor_data` prints nothing | Topic uses `BEST_EFFORT`; pass `--qos-reliability best_effort` (and verify `ros2_xsens_mti_driver` is running on `/imu/data`) |
 | No `/imu/data` messages or `[WDG] IMU stale` on startup | Start `ros2 launch ros2_xsens_mti_driver xsens_mti_node.launch.py` from `xsens_ws`, verify USB/`dialout` access, or check `imu_topic` |
 | Thrusters stay at `1500` when testing `interface.py` | IMU not running and `imu_timeout_sec` not `>= 3600.0`; launch with `imu_timeout_sec:=3600.0` for dry bench tests |
-| `HEAVE` depth PID keeps snapping toward `0.0` | Ensure `feed_heave_from_sensor_data` is `false` (default) when depth comes from `pecka_tvmc/control/current_point` |
+| `HEAVE` depth PID keeps snapping toward `0.0` | Verify `/sensors/depth` is publishing so `ImuBridgeNode` sets `SensorData.depth_valid = true` |
 | Vehicle spins away instead of holding angle | Sign mismatch between IMU angle and `thrustVectors` for that DoF — flip the row sign in `config/config.json` |
 

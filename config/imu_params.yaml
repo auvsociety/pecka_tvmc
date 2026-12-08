@@ -19,6 +19,3 @@ imu_bridge:
     imu_roll:  0.0
     imu_pitch: 0.0
     imu_yaw:   0.0
-
-    # Automatically publish current_point for ROLL/PITCH/YAW PIDs
-    auto_feed_current_point: true

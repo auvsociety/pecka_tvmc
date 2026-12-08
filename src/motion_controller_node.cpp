@@ -49,11 +49,8 @@ void MotionControllerNode::declareParameters() {
       pkg_share + "/config/config.json",
       desc("Thruster config JSON path", true));
   declare_parameter("control_loop_hz",    100.0, desc("Control loop Hz"));
-  declare_parameter("imu_timeout_sec",      0.5, desc("IMU watchdog timeout s (>=3600 or <=0 disables)"));
+  declare_parameter("imu_timeout_sec",      0.5, desc("SensorData watchdog timeout s (>=3600 or <=0 disables)"));
   declare_parameter("setpoint_timeout_sec", 2.0, desc("Setpoint watchdog timeout s (>=3600 or <=0 disables)"));
-  declare_parameter("imu_topic", "/imu/data", desc("Xsens IMU topic", true));
-  declare_parameter("feed_heave_from_sensor_data", false,
-      desc("Feed HEAVE PID from /pecka_tvmc/sensor_data depth field"));
 
   for (const char* n : kDofNames) {
     const std::string pfx = std::string("pid.") + n;
@@ -76,10 +73,9 @@ void MotionControllerNode::declareParameters() {
 
 // ── loadConfig
 void MotionControllerNode::loadConfig() {
-  config_path_         = get_parameter("config_path").as_string();
-  imu_timeout_s_       = get_parameter("imu_timeout_sec").as_double();
-  sp_timeout_s_        = get_parameter("setpoint_timeout_sec").as_double();
-  feed_heave_from_sd_  = get_parameter("feed_heave_from_sensor_data").as_bool();
+  config_path_   = get_parameter("config_path").as_string();
+  imu_timeout_s_ = get_parameter("imu_timeout_sec").as_double();
+  sp_timeout_s_  = get_parameter("setpoint_timeout_sec").as_double();
   try {
     config_ = loadThrusterConfig(config_path_);
   } catch (const std::exception& e) {
@@ -92,7 +88,7 @@ void MotionControllerNode::loadConfig() {
 void MotionControllerNode::initControllers() {
   std::lock_guard<std::mutex> lk(state_mtx_);
   for (uint8_t d = 0; d < DOF_COUNT; ++d) {
-    modes_[d]      = pecka_tvmc::msg::ControlMode::OPEN_LOOP;
+    modes_[d]      = pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP;
     dof_thrust_[d] = 0.0f;
     applyParamsToPid(d);
   }
@@ -107,69 +103,37 @@ void MotionControllerNode::initControllers() {
 
 // ── setupSubscribers
 void MotionControllerNode::setupSubscribers() {
-  const std::string imu_topic = get_parameter("imu_topic").as_string();
-
-  sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(
-      imu_topic, sensor_qos_,
-      [this](sensor_msgs::msg::Imu::SharedPtr m){ imuCb(m); });
-
   sub_sd_ = create_subscription<pecka_tvmc::msg::SensorData>(
       "/pecka_tvmc/sensor_data", sensor_qos_,
       [this](pecka_tvmc::msg::SensorData::SharedPtr m){ sensorDataCb(m); });
 
-  // Control topics — topic names kept identical to ROS1 pecka_tvmc namespace
   sub_cmd_ = create_subscription<pecka_tvmc::msg::Command>(
-      "pecka_tvmc/control/command", cmd_qos_,
+      "/pecka_tvmc/command", cmd_qos_,
       [this](pecka_tvmc::msg::Command::SharedPtr m){ commandCb(m); });
 
-  sub_mode_ = create_subscription<pecka_tvmc::msg::ControlMode>(
-      "pecka_tvmc/control/control_mode", cmd_qos_,
-      [this](pecka_tvmc::msg::ControlMode::SharedPtr m){ controlModeCb(m); });
-
-  sub_cur_ = create_subscription<pecka_tvmc::msg::CurrentPoint>(
-      "pecka_tvmc/control/current_point", cmd_qos_,
-      [this](pecka_tvmc::msg::CurrentPoint::SharedPtr m){ currentPointCb(m); });
-
   sub_tgt_ = create_subscription<pecka_tvmc::msg::TargetPoint>(
-      "pecka_tvmc/control/target_point", cmd_qos_,
+      "/pecka_tvmc/target_point", cmd_qos_,
       [this](pecka_tvmc::msg::TargetPoint::SharedPtr m){ targetPointCb(m); });
 
   sub_thr_ = create_subscription<pecka_tvmc::msg::Thrust>(
-      "pecka_tvmc/control/thrust", cmd_qos_,
+      "/pecka_tvmc/thrust_cmd", cmd_qos_,
       [this](pecka_tvmc::msg::Thrust::SharedPtr m){ thrustCb(m); });
-
-  sub_pid_k_ = create_subscription<pecka_tvmc::msg::PidConstants>(
-      "pecka_tvmc/control/pid_constants", cmd_qos_,
-      [this](pecka_tvmc::msg::PidConstants::SharedPtr m){ pidConstantsCb(m); });
-
-  sub_pid_l_ = create_subscription<pecka_tvmc::msg::PidLimits>(
-      "pecka_tvmc/control/pid_limits", cmd_qos_,
-      [this](pecka_tvmc::msg::PidLimits::SharedPtr m){ pidLimitsCb(m); });
 }
 
 // ── setupPublishers
 void MotionControllerNode::setupPublishers() {
-  // Diagnostic stamped thrust vector
-  pub_tv_  = create_publisher<pecka_tvmc::msg::ThrustVector>(
-      "pecka_tvmc/thrust", sensor_qos_);
-  // Raw Float32MultiArray for PwmBridgeNode — RELIABLE so safe-state zeros never drop
-  pub_raw_ = create_publisher<std_msgs::msg::Float32MultiArray>(
-      "pecka_tvmc/thrust_raw", cmd_qos_);
+  // Normalised per-thruster thrust vector → PwmBridgeNode & diagnostics (RELIABLE so zeros never drop)
+  pub_tv_ = create_publisher<pecka_tvmc::msg::ThrustVector>(
+      "/pecka_tvmc/thrust", cmd_qos_);
 }
 
 // ── setupServices
 void MotionControllerNode::setupServices() {
   svc_mode_ = create_service<pecka_tvmc::srv::SetControlMode>(
-      "pecka_tvmc/set_control_mode",
+      "/pecka_tvmc/set_control_mode",
       [this](pecka_tvmc::srv::SetControlMode::Request::SharedPtr req,
              pecka_tvmc::srv::SetControlMode::Response::SharedPtr resp){
         handleSetControlMode(req, resp); });
-
-  svc_pid_ = create_service<pecka_tvmc::srv::GetPidConstants>(
-      "pecka_tvmc/get_pid_constants",
-      [this](pecka_tvmc::srv::GetPidConstants::Request::SharedPtr req,
-             pecka_tvmc::srv::GetPidConstants::Response::SharedPtr resp){
-        handleGetPidConstants(req, resp); });
 }
 
 // ── setupTimers
@@ -241,36 +205,17 @@ void MotionControllerNode::setpointWatchdogCb() {
   }
 }
 
-// ── imuCb
-void MotionControllerNode::imuCb(sensor_msgs::msg::Imu::SharedPtr /*msg*/) {
-  bool sp_ready = false;
-  {
-    std::lock_guard<std::mutex> lk(state_mtx_);
-    last_imu_t_ = now();
-    sp_ready = sp_ok_.load() || spWatchdogDisabled();
-  }
-  const bool was_ok = imu_ok_.exchange(true);
-  if (safe_.load() && sp_ready) {
-    safe_.store(false);
-    RCLCPP_INFO(get_logger(), "[WDG] IMU %s — control active",
-                was_ok ? "healthy" : "recovered");
-  }
-}
-
-// ── sensorDataCb — main sensor feed
+// ── sensorDataCb — unified sensor feed (roll/pitch/yaw + depth) & IMU watchdog
 void MotionControllerNode::sensorDataCb(
     pecka_tvmc::msg::SensorData::SharedPtr msg)
 {
   std::lock_guard<std::mutex> lk(state_mtx_);
   last_imu_t_ = now();
-  imu_ok_.store(true);
-  if (safe_.load()) {
-    if (sp_ok_.load() || spWatchdogDisabled()) {
-      safe_.store(false);
-      RCLCPP_INFO(get_logger(), "[WDG] SensorData recovered — control active");
-    } else {
-      return;
-    }
+  const bool was_ok = imu_ok_.exchange(true);
+  if (safe_.load() && (sp_ok_.load() || spWatchdogDisabled())) {
+    safe_.store(false);
+    RCLCPP_INFO(get_logger(), "[WDG] SensorData %s — control active",
+                was_ok ? "healthy" : "recovered");
   }
 
   struct { uint8_t dof; float val; } feeds[] = {
@@ -279,11 +224,11 @@ void MotionControllerNode::sensorDataCb(
       {YAW,   msg->yaw},
   };
   for (auto& f : feeds) {
-    if (modes_[f.dof] == pecka_tvmc::msg::ControlMode::CLOSED_LOOP)
+    if (modes_[f.dof] == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP)
       pids_[f.dof].setCurrent(f.val);
   }
-  if (feed_heave_from_sd_ &&
-      modes_[HEAVE] == pecka_tvmc::msg::ControlMode::CLOSED_LOOP) {
+  if (msg->depth_valid &&
+      modes_[HEAVE] == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP) {
     pids_[HEAVE].setCurrent(msg->depth);
   }
 }
@@ -299,7 +244,7 @@ void MotionControllerNode::computeAndPublish() {
     // Update closed-loop PID outputs (only when not in safe state)
     if (!safe_.load()) {
       for (uint8_t d = 0; d < DOF_COUNT; ++d) {
-        if (modes_[d] == pecka_tvmc::msg::ControlMode::CLOSED_LOOP)
+        if (modes_[d] == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP)
           dof_thrust_[d] = pids_[d].update(now_sec);
       }
     }
@@ -327,17 +272,12 @@ void MotionControllerNode::computeAndPublish() {
     out_thrust = thr_thrust_;
   }
 
-  // Stamped diagnostic
+  // Stamped thruster vector → PwmBridgeNode & diagnostics
   pecka_tvmc::msg::ThrustVector tv;
   tv.header.stamp    = stamp;
   tv.header.frame_id = "base_link";
-  tv.thrust          = out_thrust;
+  tv.thrust          = std::move(out_thrust);
   pub_tv_->publish(tv);
-
-  // Raw array → PwmBridgeNode
-  std_msgs::msg::Float32MultiArray raw;
-  raw.data = std::move(out_thrust);
-  pub_raw_->publish(raw);
 }
 
 // ── enterSafeState
@@ -356,7 +296,7 @@ void MotionControllerNode::enterSafeState(const char* reason) {
 // ── setControlMode
 void MotionControllerNode::setControlMode(uint8_t dof, uint8_t mode) {
   modes_[dof] = mode;
-  if (mode == pecka_tvmc::msg::ControlMode::CLOSED_LOOP)
+  if (mode == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP)
     pids_[dof].reset();
   else
     dof_thrust_[dof] = 0.0f;
@@ -371,7 +311,7 @@ void MotionControllerNode::commandCb(pecka_tvmc::msg::Command::SharedPtr msg) {
       {
         std::lock_guard<std::mutex> lk(state_mtx_);
         for (uint8_t d = 0; d < DOF_COUNT; ++d) {
-          setControlMode(d, pecka_tvmc::msg::ControlMode::OPEN_LOOP);
+          setControlMode(d, pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP);
         }
       }
       computeAndPublish(); break;
@@ -380,19 +320,6 @@ void MotionControllerNode::commandCb(pecka_tvmc::msg::Command::SharedPtr msg) {
     default:
       RCLCPP_WARN(get_logger(), "Unknown command %d", msg->command);
   }
-}
-
-void MotionControllerNode::controlModeCb(pecka_tvmc::msg::ControlMode::SharedPtr msg) {
-  if (msg->dof >= DOF_COUNT) { RCLCPP_ERROR(get_logger(), "Bad DoF %d", msg->dof); return; }
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  setControlMode(msg->dof, msg->mode);
-}
-
-void MotionControllerNode::currentPointCb(pecka_tvmc::msg::CurrentPoint::SharedPtr msg) {
-  if (msg->dof >= DOF_COUNT || !std::isfinite(msg->current)) return;
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (safe_.load()) return;
-  pids_[msg->dof].setCurrent(msg->current);
 }
 
 void MotionControllerNode::targetPointCb(pecka_tvmc::msg::TargetPoint::SharedPtr msg) {
@@ -417,7 +344,7 @@ void MotionControllerNode::thrustCb(pecka_tvmc::msg::Thrust::SharedPtr msg) {
   bool imu_ready = false;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    if (modes_[msg->dof] != pecka_tvmc::msg::ControlMode::OPEN_LOOP) {
+    if (modes_[msg->dof] != pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP) {
       RCLCPP_ERROR(get_logger(), "[DoF %d] Closed-loop active, cannot set thrust", msg->dof);
       return;
     }
@@ -432,59 +359,34 @@ void MotionControllerNode::thrustCb(pecka_tvmc::msg::Thrust::SharedPtr msg) {
   }
 }
 
-void MotionControllerNode::pidConstantsCb(pecka_tvmc::msg::PidConstants::SharedPtr msg) {
-  if (msg->dof >= DOF_COUNT) return;
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  PidController::Gains g = pids_[msg->dof].gains();  // preserve derivative_n
-  g.kp = msg->kp; g.ki = msg->ki; g.kd = msg->kd;
-  g.ko = msg->ko; g.acceptable_error = msg->acceptable_error;
-  pids_[msg->dof].setGains(g);
-}
-
-void MotionControllerNode::pidLimitsCb(pecka_tvmc::msg::PidLimits::SharedPtr msg) {
-  if (msg->dof >= DOF_COUNT) return;
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  PidController::Limits l;
-  l.output_min = msg->output_min; l.output_max = msg->output_max;
-  l.integral_min = msg->integral_min; l.integral_max = msg->integral_max;
-  pids_[msg->dof].setLimits(l);
-}
-
 // ── Service handlers
 void MotionControllerNode::handleSetControlMode(
     pecka_tvmc::srv::SetControlMode::Request::SharedPtr req,
     pecka_tvmc::srv::SetControlMode::Response::SharedPtr resp)
 {
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  if (req->apply_all) {
-    for (uint8_t d = 0; d < DOF_COUNT; ++d) setControlMode(d, req->mode);
-    resp->success = true; resp->message = "Applied to all DoFs";
-  } else if (req->dof < DOF_COUNT) {
-    setControlMode(req->dof, req->mode);
-    resp->success = true; resp->message = "Applied to DoF " + std::to_string(req->dof);
-  } else {
-    resp->success = false; resp->message = "Invalid DoF";
+  bool imu_ready = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    if (req->apply_all) {
+      for (uint8_t d = 0; d < DOF_COUNT; ++d) setControlMode(d, req->mode);
+      resp->success = true; resp->message = "Applied to all DoFs";
+    } else if (req->dof < DOF_COUNT) {
+      setControlMode(req->dof, req->mode);
+      resp->success = true; resp->message = "Applied to DoF " + std::to_string(req->dof);
+    } else {
+      resp->success = false; resp->message = "Invalid DoF";
+      return;
+    }
+    if (req->mode == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP) {
+      last_sp_t_ = now();
+      sp_ok_.store(true);
+      imu_ready = imu_ok_.load() || imuWatchdogDisabled();
+    }
   }
-}
-
-void MotionControllerNode::handleGetPidConstants(
-    pecka_tvmc::srv::GetPidConstants::Request::SharedPtr req,
-    pecka_tvmc::srv::GetPidConstants::Response::SharedPtr resp)
-{
-  if (req->dof >= DOF_COUNT) { resp->success = false; return; }
-  std::lock_guard<std::mutex> lk(state_mtx_);
-  const auto& g = pids_[req->dof].gains();
-  const auto& l = pids_[req->dof].limits();
-  resp->kp               = g.kp;
-  resp->ki               = g.ki;
-  resp->kd               = g.kd;
-  resp->ko               = g.ko;
-  resp->acceptable_error = g.acceptable_error;
-  resp->output_min       = l.output_min;
-  resp->output_max       = l.output_max;
-  resp->integral_min     = l.integral_min;
-  resp->integral_max     = l.integral_max;
-  resp->success          = true;
+  if (imu_ready && safe_.load()) {
+    safe_.store(false);
+    RCLCPP_INFO(get_logger(), "[WDG] Closed-loop mode enabled — control active");
+  }
 }
 
 // ── Parameter live-update
@@ -502,10 +404,6 @@ MotionControllerNode::onParamChange(const std::vector<rclcpp::Parameter>& params
     }
     if (name == "setpoint_timeout_sec") {
       sp_timeout_s_ = p.as_double();
-      continue;
-    }
-    if (name == "feed_heave_from_sensor_data") {
-      feed_heave_from_sd_ = p.as_bool();
       continue;
     }
     if (name == "control_loop_hz") {

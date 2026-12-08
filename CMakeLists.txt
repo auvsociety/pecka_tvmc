@@ -35,18 +35,11 @@ find_package(ament_index_cpp    REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DoF.msg"
   "msg/Command.msg"
-  "msg/ControlMode.msg"
-  "msg/CurrentPoint.msg"
   "msg/TargetPoint.msg"
-  "msg/PidConstants.msg"
-  "msg/PidLimits.msg"
   "msg/Thrust.msg"
-  "msg/LEDControl.msg"
   "msg/SensorData.msg"
-  "msg/PwmValues.msg"
   "msg/ThrustVector.msg"
   "srv/SetControlMode.srv"
-  "srv/GetPidConstants.srv"
   DEPENDENCIES std_msgs geometry_msgs
 )
 
@@ -140,6 +133,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_pecka_tvmc
     thruster_config
     imu_bridge_component
+    motion_controller_component
     pwm_bridge_component
     "${cpp_typesupport_target}"
   )
