@@ -267,7 +267,21 @@ class ROVController(Node):
             SensorData, "/pecka_tvmc/sensor_data",
             self._on_sensor_data, sensor_qos)
 
+        self._timer_pid_keepalive = self.create_timer(0.3, self._pid_keepalive_cb)
         self._pub_zero_thrust()
+
+    def _pid_keepalive_cb(self):
+        """Re-publish TargetPoint for active PIDs so MotionController setpoint watchdog stays fed."""
+        if not self._running:
+            return
+        with self._lock:
+            active = [
+                (d, self._pid_targets[d])
+                for d in range(DOF_COUNT)
+                if self._pid_on[d] and d in self._pid_targets
+            ]
+        for dof, tgt in active:
+            self._pub_target.publish(TargetPoint(dof=dof, target=float(tgt)))
 
     # ── Subscriber callbacks
     def _on_sensor_data(self, msg: SensorData):
@@ -655,11 +669,16 @@ class ROVController(Node):
                     last_draw = now
 
         self._running = False
-        self._pub_zero_thrust()
+        self.reset_all()
         os.write(sys.stdout.fileno(), (SC + "\r\n").encode())
 
     def destroy_node(self):
-        self._pub_zero_thrust()
+        self._running = False
+        try:
+            self._pub_cmd.publish(Command(command=Command.RESET_THRUSTERS))
+            self._pub_zero_thrust()
+        except Exception:
+            pass
         super().destroy_node()
 
 

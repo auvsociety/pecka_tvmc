@@ -241,7 +241,21 @@ class PidTuner(Node):
             ThrustVector, "/pecka_tvmc/thrust",
             self._on_thrust_vector, sensor_qos)
 
+        self._timer_pid_keepalive = self.create_timer(0.3, self._pid_keepalive_cb)
         self._try_load_params()
+
+    def _pid_keepalive_cb(self):
+        """Re-publish TargetPoint for closed-loop DoFs so MotionController setpoint watchdog stays fed."""
+        if not self._running:
+            return
+        with self._lock:
+            active = [
+                (d, self._dof_state[d].target)
+                for d in range(DOF_COUNT)
+                if self._dof_state[d].mode == SetControlMode.Request.CLOSED_LOOP
+            ]
+        for dof, tgt in active:
+            self._pub_target.publish(TargetPoint(dof=dof, target=float(tgt)))
 
     # ── Subscriber callbacks ──────────────────────────────────────────────────
     def _on_sensor_data(self, msg: SensorData):
