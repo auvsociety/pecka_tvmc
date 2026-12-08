@@ -7,10 +7,16 @@
 #include <vector>
 
 #include "pecka_tvmc/imu_bridge_node.hpp"
+#include "pecka_tvmc/motion_controller_node.hpp"
 #include "pecka_tvmc/pid_controller.hpp"
 #include "pecka_tvmc/pwm_bridge_node.hpp"
 #include "pecka_tvmc/thruster_config.hpp"
-#include "std_msgs/msg/float32_multi_array.hpp"
+#include "pecka_tvmc/msg/command.hpp"
+#include "pecka_tvmc/msg/do_f.hpp"
+#include "pecka_tvmc/msg/sensor_data.hpp"
+#include "pecka_tvmc/msg/target_point.hpp"
+#include "pecka_tvmc/msg/thrust_vector.hpp"
+#include "pecka_tvmc/srv/set_control_mode.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
 
 using pecka_tvmc::ImuBridgeNode;
@@ -140,16 +146,16 @@ TEST(PwmBridgeTest, PeriodicKeepaliveRefreshesSteadyThrustAndDropsToNeutral) {
       [&](std_msgs::msg::Int32MultiArray::SharedPtr msg) {
         received_pwms.push_back(msg->data);
       });
-  auto pub = tester->create_publisher<std_msgs::msg::Float32MultiArray>(
-      "pecka_tvmc/thrust_raw", rclcpp::QoS(50).reliable());
+  auto pub = tester->create_publisher<pecka_tvmc::msg::ThrustVector>(
+      "/pecka_tvmc/thrust", rclcpp::QoS(50).reliable());
 
   rclcpp::executors::SingleThreadedExecutor exec;
   exec.add_node(bridge);
   exec.add_node(tester);
 
   // Publish steady surge-like thrust across 6 thrusters for ~180 ms
-  std_msgs::msg::Float32MultiArray cmd;
-  cmd.data = {50.0f, 50.0f, 50.0f, 0.0f, 0.0f, 0.0f};
+  pecka_tvmc::msg::ThrustVector cmd;
+  cmd.thrust = {50.0f, 50.0f, 50.0f, 0.0f, 0.0f, 0.0f};
   for (int i = 0; i < 18; ++i) {
     pub->publish(cmd);
     exec.spin_some();
@@ -171,7 +177,7 @@ TEST(PwmBridgeTest, PeriodicKeepaliveRefreshesSteadyThrustAndDropsToNeutral) {
   EXPECT_GE(active_msgs, 3u) << "Keepalive did not re-publish steady PWM commands";
 
   // Transition back to all-zero must publish neutral immediately without wait
-  cmd.data = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  cmd.thrust = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   pub->publish(cmd);
   for (int i = 0; i < 5; ++i) {
     exec.spin_some();
@@ -183,6 +189,91 @@ TEST(PwmBridgeTest, PeriodicKeepaliveRefreshesSteadyThrustAndDropsToNeutral) {
   ASSERT_EQ(last.size(), 6u);
   for (int32_t v : last) {
     EXPECT_EQ(v, 1500);
+  }
+}
+
+TEST(MotionControllerTest, SensorDataDepthValidDrivesHeaveAndResetsSafely) {
+  int argc = 0;
+  rclcpp::init(argc, nullptr);
+  struct RclcppGuard {
+    ~RclcppGuard() { if (rclcpp::ok()) rclcpp::shutdown(); }
+  } guard;
+
+  rclcpp::NodeOptions mc_opts;
+  mc_opts.parameter_overrides({
+      rclcpp::Parameter("config_path", std::string(PECKA_TEST_CONFIG_PATH)),
+      rclcpp::Parameter("control_loop_hz", 50.0),
+      rclcpp::Parameter("imu_timeout_sec", 2.0),
+      rclcpp::Parameter("setpoint_timeout_sec", 2.0),
+      rclcpp::Parameter("pid.heave.kp", 10.0),
+      rclcpp::Parameter("pid.heave.ki", 0.0),
+      rclcpp::Parameter("pid.heave.kd", 0.0),
+      rclcpp::Parameter("pid.heave.ko", 0.0),
+  });
+  auto mc = std::make_shared<pecka_tvmc::MotionControllerNode>(mc_opts);
+  auto tester = std::make_shared<rclcpp::Node>("mc_test_driver");
+
+  std::vector<float> latest_thrust;
+  auto sub_tv = tester->create_subscription<pecka_tvmc::msg::ThrustVector>(
+      "/pecka_tvmc/thrust", rclcpp::QoS(50).reliable(),
+      [&](pecka_tvmc::msg::ThrustVector::SharedPtr msg) {
+        latest_thrust = msg->thrust;
+      });
+  auto pub_sd = tester->create_publisher<pecka_tvmc::msg::SensorData>(
+      "/pecka_tvmc/sensor_data", rclcpp::QoS(10).best_effort());
+  auto pub_tgt = tester->create_publisher<pecka_tvmc::msg::TargetPoint>(
+      "/pecka_tvmc/target_point", rclcpp::QoS(50).reliable());
+  auto pub_cmd = tester->create_publisher<pecka_tvmc::msg::Command>(
+      "/pecka_tvmc/command", rclcpp::QoS(50).reliable());
+  auto cli_mode = tester->create_client<pecka_tvmc::srv::SetControlMode>(
+      "/pecka_tvmc/set_control_mode");
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(mc);
+  exec.add_node(tester);
+
+  ASSERT_TRUE(cli_mode->wait_for_service(std::chrono::seconds(1)));
+  auto req = std::make_shared<pecka_tvmc::srv::SetControlMode::Request>();
+  req->dof = pecka_tvmc::msg::DoF::HEAVE;
+  req->mode = pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP;
+  req->apply_all = false;
+  auto fut = cli_mode->async_send_request(req);
+  while (fut.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
+    exec.spin_some();
+  }
+  EXPECT_TRUE(fut.get()->success);
+
+  pecka_tvmc::msg::TargetPoint tgt;
+  tgt.dof = pecka_tvmc::msg::DoF::HEAVE;
+  tgt.target = 1.0f;
+  pub_tgt->publish(tgt);
+
+  pecka_tvmc::msg::SensorData sd;
+  sd.depth = 0.0f;
+  sd.depth_valid = true;
+  for (int i = 0; i < 8; ++i) {
+    pub_sd->publish(sd);
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+
+  ASSERT_EQ(latest_thrust.size(), 6u);
+  EXPECT_FLOAT_EQ(latest_thrust[0], 0.0f);
+  EXPECT_FLOAT_EQ(latest_thrust[1], 0.0f);
+  EXPECT_FLOAT_EQ(latest_thrust[2], 0.0f);
+  EXPECT_GT(latest_thrust[3], 5.0f);
+  EXPECT_GT(latest_thrust[4], 5.0f);
+  EXPECT_GT(latest_thrust[5], 5.0f);
+
+  pecka_tvmc::msg::Command rst;
+  rst.command = pecka_tvmc::msg::Command::RESET_THRUSTERS;
+  pub_cmd->publish(rst);
+  for (int i = 0; i < 4; ++i) {
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  for (float v : latest_thrust) {
+    EXPECT_FLOAT_EQ(v, 0.0f);
   }
 }
 

@@ -8,8 +8,6 @@
 #include "tf2/LinearMath/Quaternion.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
-#include "pecka_tvmc/msg/do_f.hpp"
-
 namespace pecka_tvmc {
 
 ImuBridgeNode::ImuBridgeNode(const rclcpp::NodeOptions& opts)
@@ -27,7 +25,6 @@ ImuBridgeNode::ImuBridgeNode(const rclcpp::NodeOptions& opts)
   declare_parameter("imu_roll",        0.0);
   declare_parameter("imu_pitch",       0.0);
   declare_parameter("imu_yaw",         0.0);
-  declare_parameter("auto_feed_current_point", true);
   declare_parameter("publish_odom_tf", true);
 
   imu_frame_       = get_parameter("imu_frame_id").as_string();
@@ -39,7 +36,6 @@ ImuBridgeNode::ImuBridgeNode(const rclcpp::NodeOptions& opts)
   imu_roll_        = get_parameter("imu_roll").as_double();
   imu_pitch_       = get_parameter("imu_pitch").as_double();
   imu_yaw_         = get_parameter("imu_yaw").as_double();
-  auto_feed_       = get_parameter("auto_feed_current_point").as_bool();
   publish_odom_tf_ = get_parameter("publish_odom_tf").as_bool();
 
   tf_dyn_    = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
@@ -62,8 +58,6 @@ ImuBridgeNode::ImuBridgeNode(const rclcpp::NodeOptions& opts)
 
   pub_sd_  = create_publisher<pecka_tvmc::msg::SensorData>(
       "/pecka_tvmc/sensor_data", sensor_qos_);
-  pub_cur_ = create_publisher<pecka_tvmc::msg::CurrentPoint>(
-      "pecka_tvmc/control/current_point", cmd_qos_);
 
   broadcastStaticTf();
   RCLCPP_INFO(get_logger(), "ImuBridgeNode ready — topic %s", imu_topic.c_str());
@@ -98,32 +92,17 @@ void ImuBridgeNode::imuCb(sensor_msgs::msg::Imu::SharedPtr msg) {
   yaw   = wrapDeg180(yaw);
 
   const float depth = last_depth_.load(std::memory_order_relaxed);
+  const bool  depth_valid = has_depth_.load(std::memory_order_relaxed);
 
-  // Publish SensorData
+  // Publish SensorData (feeds MotionControllerNode + tools)
   pecka_tvmc::msg::SensorData sd;
-  sd.header     = msg->header;
-  sd.yaw        = yaw;
-  sd.pitch      = pitch;
-  sd.roll       = roll;
-  sd.depth      = depth;
-  sd.depth_rate = 0.0f;
+  sd.header      = msg->header;
+  sd.depth       = depth;
+  sd.depth_valid = depth_valid;
+  sd.yaw         = yaw;
+  sd.pitch       = pitch;
+  sd.roll        = roll;
   pub_sd_->publish(sd);
-
-  // Auto-feed angular (and depth when available) current_point to MotionControllerNode PIDs
-  if (auto_feed_) {
-    auto send = [&](uint8_t dof, float val) {
-      pecka_tvmc::msg::CurrentPoint cp;
-      cp.dof     = dof;
-      cp.current = val;
-      pub_cur_->publish(cp);
-    };
-    send(pecka_tvmc::msg::DoF::ROLL,  roll);
-    send(pecka_tvmc::msg::DoF::PITCH, pitch);
-    send(pecka_tvmc::msg::DoF::YAW,   yaw);
-    if (has_depth_.load(std::memory_order_relaxed)) {
-      send(pecka_tvmc::msg::DoF::HEAVE, depth);
-    }
-  }
 
   // Dynamic TF: odom -> base_link orientation (never collides with static base_link -> imu_link)
   if (publish_odom_tf_) {

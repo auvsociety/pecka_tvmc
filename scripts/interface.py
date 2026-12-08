@@ -7,10 +7,11 @@ from rclpy.node import Node
 from rclpy.qos import (QoSProfile, ReliabilityPolicy, DurabilityPolicy,
                         HistoryPolicy)
 
-from std_msgs.msg   import Int32MultiArray
-from pecka_tvmc.msg import (PidConstants, PidLimits, TargetPoint,
-                             ControlMode, Command, SensorData,
-                             ThrustVector, Thrust)
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
+from std_msgs.msg       import Int32MultiArray
+from pecka_tvmc.msg     import Command, SensorData, TargetPoint, Thrust, ThrustVector
+from pecka_tvmc.srv     import SetControlMode
 
 # ── ANSI
 R   = "\033[0m"
@@ -245,23 +246,23 @@ class ROVController(Node):
 
         # ── Publishers
         self._pub_thrust = self.create_publisher(
-            Thrust, "pecka_tvmc/control/thrust", cmd_qos)
-        self._pub_mode   = self.create_publisher(
-            ControlMode, "pecka_tvmc/control/control_mode", cmd_qos)
-        self._pub_pid_k  = self.create_publisher(
-            PidConstants, "pecka_tvmc/control/pid_constants", cmd_qos)
-        self._pub_pid_l  = self.create_publisher(
-            PidLimits, "pecka_tvmc/control/pid_limits", cmd_qos)
+            Thrust, "/pecka_tvmc/thrust_cmd", cmd_qos)
         self._pub_target = self.create_publisher(
-            TargetPoint, "pecka_tvmc/control/target_point", cmd_qos)
+            TargetPoint, "/pecka_tvmc/target_point", cmd_qos)
         self._pub_cmd    = self.create_publisher(
-            Command, "pecka_tvmc/control/command", cmd_qos)
+            Command, "/pecka_tvmc/command", cmd_qos)
+
+        # ── Service / parameter clients
+        self._cli_mode   = self.create_client(
+            SetControlMode, "/pecka_tvmc/set_control_mode")
+        self._cli_params = self.create_client(
+            SetParameters, "/motion_controller/set_parameters")
 
         # ── Subscribers
         self.create_subscription(
-            ThrustVector, "pecka_tvmc/thrust",     self._on_thrust,  sensor_qos)
+            ThrustVector, "/pecka_tvmc/thrust",     self._on_thrust,  sensor_qos)
         self.create_subscription(
-            Int32MultiArray, "/control/pwm",      self._on_pwm,     sensor_qos)
+            Int32MultiArray, "/control/pwm",        self._on_pwm,     sensor_qos)
         self.create_subscription(
             SensorData, "/pecka_tvmc/sensor_data",
             self._on_sensor_data, sensor_qos)
@@ -337,6 +338,35 @@ class ROVController(Node):
             self._pid_yaml_path = loaded_path
         return True, loaded_path
 
+    # ── Service helpers (safe with background rclpy.spin thread)
+    @staticmethod
+    def _call_client(client, req, timeout: float = 0.5) -> bool:
+        if not client.service_is_ready():
+            return False
+        done = threading.Event()
+        fut = client.call_async(req)
+        fut.add_done_callback(lambda _f: done.set())
+        return done.wait(timeout=timeout) and fut.exception() is None
+
+    def _set_pid_params(self, dof: int, preset: dict[str, float]) -> bool:
+        pfx = f"pid.{DOF_KEYS[dof]}."
+        req = SetParameters.Request()
+        req.parameters = [
+            Parameter(
+                name=pfx + field,
+                value=ParameterValue(
+                    type=ParameterType.PARAMETER_DOUBLE,
+                    double_value=float(preset[field]),
+                ),
+            )
+            for field in PID_FIELD_KEYS
+        ]
+        return self._call_client(self._cli_params, req)
+
+    def _set_control_mode(self, dof: int, mode: int, apply_all: bool = False) -> bool:
+        req = SetControlMode.Request(dof=dof, mode=mode, apply_all=apply_all)
+        return self._call_client(self._cli_mode, req)
+
     def pid_enable(self, dof: int):
         if not DOF_FEEDBACK[dof]:
             self._status = (f"✗ {DOF_NAMES[dof]} has no position feedback — "
@@ -355,45 +385,25 @@ class ROVController(Node):
             self._status = f"✗ No PID preset for {DOF_NAMES[dof]}"
             return
 
-        k = PidConstants(
-            dof=dof,
-            kp=float(preset["kp"]),
-            ki=float(preset["ki"]),
-            kd=float(preset["kd"]),
-            acceptable_error=float(preset["acceptable_error"]),
-            ko=float(preset["ko"]),
-        )
-        lm = PidLimits(
-            dof=dof,
-            output_min=float(preset["output_min"]),
-            output_max=float(preset["output_max"]),
-            integral_min=float(preset["integral_min"]),
-            integral_max=float(preset["integral_max"]),
-        )
-        t = TargetPoint(dof=dof, target=float(tgt))
+        params_ok = self._set_pid_params(dof, preset)
+        self._pub_target.publish(TargetPoint(dof=dof, target=float(tgt)))
+        mode_ok = self._set_control_mode(dof, SetControlMode.Request.CLOSED_LOOP)
 
-        self._pub_pid_k.publish(k)
-        self._pub_pid_l.publish(lm)
-        self._pub_target.publish(t)
-
-        m = ControlMode()
-        m.dof  = dof
-        m.mode = ControlMode.CLOSED_LOOP
-        self._pub_mode.publish(m)
+        if not mode_ok:
+            self._status = f"✗ /pecka_tvmc/set_control_mode unavailable"
+            return
 
         with self._lock:
             self._pid_on[dof] = True
-        if ok:
+        if ok and params_ok:
             self._status = (f"✓ {DOF_NAMES[dof]} PID enabled "
-                            f"(kp={k.kp:g}, ki={k.ki:g}, kd={k.kd:g}, tgt={t.target:g})")
+                            f"(kp={preset['kp']:g}, ki={preset['ki']:g}, "
+                            f"kd={preset['kd']:g}, tgt={tgt:g})")
         else:
-            self._status = f"✓ {DOF_NAMES[dof]} PID enabled (cached; {detail})"
+            self._status = f"✓ {DOF_NAMES[dof]} PID enabled ({detail})"
 
     def pid_disable(self, dof: int):
-        m = ControlMode()
-        m.dof  = dof
-        m.mode = ControlMode.OPEN_LOOP
-        self._pub_mode.publish(m)
+        self._set_control_mode(dof, SetControlMode.Request.OPEN_LOOP)
         with self._lock:
             self._pid_on[dof] = False
         self._status = f"✓ {DOF_NAMES[dof]} PID disabled"
@@ -408,11 +418,7 @@ class ROVController(Node):
         c = Command()
         c.command = Command.RESET_THRUSTERS
         self._pub_cmd.publish(c)
-        for dof in range(DOF_COUNT):
-            m = ControlMode()
-            m.dof  = dof
-            m.mode = ControlMode.OPEN_LOOP
-            self._pub_mode.publish(m)
+        self._set_control_mode(0, SetControlMode.Request.OPEN_LOOP, apply_all=True)
         with self._lock:
             self._thrust_cmd = [0.0] * DOF_COUNT
             self._pid_on     = [False] * DOF_COUNT

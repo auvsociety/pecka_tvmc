@@ -10,9 +10,8 @@ motion_controller:
 
     config_path: ""                   # empty = use package default
     control_loop_hz:       100.0
-    imu_timeout_sec:         0.5      # WDG: safe-state if IMU stalls > 0.5 s
+    imu_timeout_sec:         0.5      # WDG: safe-state if SensorData stalls > 0.5 s
     setpoint_timeout_sec:    2.0      # WDG: safe-state if no setpoint > 2 s
-    imu_topic: "/imu/data"            # Xsens MTi-610 via xsens_mti_driver
 
     # ── SURGE ──────────────────────────────────────────────────────────────
     pid:

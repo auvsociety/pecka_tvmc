@@ -25,14 +25,16 @@
 #
 # Subscribes:
 #   /pecka_tvmc/sensor_data (SensorData)   — live current values
-#   /pecka_tvmc/thrust        (ThrustVector) — live per-thruster output
+#   /pecka_tvmc/thrust      (ThrustVector) — live per-thruster output
 #
 # Publishes:
-#   pecka_tvmc/control/pid_constants  (PidConstants)
-#   pecka_tvmc/control/pid_limits     (PidLimits)
-#   pecka_tvmc/control/target_point   (TargetPoint)
-#   pecka_tvmc/control/control_mode   (ControlMode)
-#   pecka_tvmc/control/command        (Command)
+#   /pecka_tvmc/target_point    (TargetPoint)
+#   /pecka_tvmc/command         (Command)
+#
+# Services / Parameters:
+#   /pecka_tvmc/set_control_mode      (SetControlMode)
+#   /motion_controller/get_parameters (GetParameters)
+#   /motion_controller/set_parameters (SetParameters)
 # =============================================================================
 
 import datetime, logging, math, os, re, select, signal, sys
@@ -43,8 +45,10 @@ from rclpy.node import Node
 from rclpy.qos import (QoSProfile, ReliabilityPolicy, DurabilityPolicy,
                         HistoryPolicy)
 
-from pecka_tvmc.msg import (PidConstants, PidLimits, TargetPoint,
-                              ControlMode, Command, SensorData, ThrustVector)
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import GetParameters, SetParameters
+from pecka_tvmc.msg import Command, SensorData, TargetPoint, ThrustVector
+from pecka_tvmc.srv import SetControlMode
 
 # ── Kill ALL logging before anything else ────────────────────────────────────
 logging.disable(logging.CRITICAL)
@@ -178,7 +182,7 @@ class KB:
 class DoFState:
     def __init__(self):
         self.gains: dict[str, float] = dict(DEFAULT_GAINS)
-        self.mode: int    = ControlMode.OPEN_LOOP
+        self.mode: int    = SetControlMode.Request.OPEN_LOOP
         self.target: float = 0.0
         self.current: float = 0.0
         self.output: float  = 0.0
@@ -216,23 +220,25 @@ class PidTuner(Node):
         )
 
         # ── Publishers ────────────────────────────────────────────────────
-        self._pub_pid_k  = self.create_publisher(
-            PidConstants, "pecka_tvmc/control/pid_constants", cmd_qos)
-        self._pub_pid_l  = self.create_publisher(
-            PidLimits, "pecka_tvmc/control/pid_limits", cmd_qos)
         self._pub_target = self.create_publisher(
-            TargetPoint, "pecka_tvmc/control/target_point", cmd_qos)
-        self._pub_mode   = self.create_publisher(
-            ControlMode, "pecka_tvmc/control/control_mode", cmd_qos)
+            TargetPoint, "/pecka_tvmc/target_point", cmd_qos)
         self._pub_cmd    = self.create_publisher(
-            Command, "pecka_tvmc/control/command", cmd_qos)
+            Command, "/pecka_tvmc/command", cmd_qos)
+
+        # ── Service / parameter clients ───────────────────────────────────
+        self._cli_mode       = self.create_client(
+            SetControlMode, "/pecka_tvmc/set_control_mode")
+        self._cli_get_params = self.create_client(
+            GetParameters, "/motion_controller/get_parameters")
+        self._cli_set_params = self.create_client(
+            SetParameters, "/motion_controller/set_parameters")
 
         # ── Subscribers ───────────────────────────────────────────────────
         self._sub_sensor = self.create_subscription(
             SensorData, "/pecka_tvmc/sensor_data",
             self._on_sensor_data, sensor_qos)
         self._sub_thrust = self.create_subscription(
-            ThrustVector, "pecka_tvmc/thrust",
+            ThrustVector, "/pecka_tvmc/thrust",
             self._on_thrust_vector, sensor_qos)
 
         self._try_load_params()
@@ -254,71 +260,90 @@ class PidTuner(Node):
                 for d in range(DOF_COUNT):
                     self._dof_state[d].output = per
 
-    # ── Parameter reader ──────────────────────────────────────────────────────
+    # ── Parameter & service helpers ───────────────────────────────────────────
+    @staticmethod
+    def _call_threaded(client, req, timeout: float = 0.6) -> bool:
+        if not client.service_is_ready():
+            return False
+        done = threading.Event()
+        fut = client.call_async(req)
+        fut.add_done_callback(lambda _f: done.set())
+        return done.wait(timeout=timeout) and fut.exception() is None
+
     def _try_load_params(self):
-        try:
-            import subprocess
-            result = subprocess.run(
-                ["ros2", "param", "dump", "--no-daemon", "/motion_controller"],
-                capture_output=True, text=True, timeout=3.0)
-            if result.returncode == 0:
-                data = yaml.safe_load(result.stdout)
-                node_params = (data.get("/motion_controller", {})
-                                   .get("ros__parameters", {})
-                                   .get("pid", {}))
-                dof_keys = ["surge", "sway", "heave", "roll", "pitch", "yaw"]
-                for i, key in enumerate(dof_keys):
-                    dp = node_params.get(key, {})
-                    for field in ALL_FIELDS:
-                        if field in dp:
-                            self._dof_state[i].gains[field] = float(dp[field])
-                self._status = "Loaded live params from /motion_controller"
-        except Exception:
-            self._status = "Using default gains (motion_controller not found)"
+        dof_keys = ["surge", "sway", "heave", "roll", "pitch", "yaw"]
+        names = [f"pid.{k}.{f}" for k in dof_keys for f in ALL_FIELDS]
+        if not self._cli_get_params.wait_for_service(timeout_sec=1.5):
+            self._status = "Using default gains (/motion_controller not found)"
+            return
+        req = GetParameters.Request(names=names)
+        fut = self._cli_get_params.call_async(req)
+        rclpy.spin_until_future_complete(self, fut, timeout_sec=1.5)
+        if not fut.done() or fut.result() is None:
+            self._status = "Using default gains (param read timed out)"
+            return
+        idx = 0
+        for i in range(DOF_COUNT):
+            for field in ALL_FIELDS:
+                val = fut.result().values[idx]
+                idx += 1
+                if val.type == ParameterType.PARAMETER_DOUBLE:
+                    self._dof_state[i].gains[field] = float(val.double_value)
+        self._status = "Loaded live params from /motion_controller"
 
-    # ── Publishers ────────────────────────────────────────────────────────────
-    def send_gains(self, dof: int):
+    # ── Publishers & service actions ──────────────────────────────────────────
+    def _build_dof_params(self, dof: int) -> list[Parameter]:
+        dof_keys = ["surge", "sway", "heave", "roll", "pitch", "yaw"]
+        pfx = f"pid.{dof_keys[dof]}."
         g = self._dof_state[dof].gains
-        k = PidConstants()
-        k.dof              = dof
-        k.kp               = g["kp"]
-        k.ki               = g["ki"]
-        k.kd               = g["kd"]
-        k.ko               = g["ko"]
-        k.acceptable_error = g["acceptable_error"]
-        self._pub_pid_k.publish(k)
+        return [
+            Parameter(
+                name=pfx + field,
+                value=ParameterValue(
+                    type=ParameterType.PARAMETER_DOUBLE,
+                    double_value=float(g[field]),
+                ),
+            )
+            for field in ALL_FIELDS
+        ]
 
-        lm = PidLimits()
-        lm.dof          = dof
-        lm.output_min   = g["output_min"]
-        lm.output_max   = g["output_max"]
-        lm.integral_min = g["integral_min"]
-        lm.integral_max = g["integral_max"]
-        self._pub_pid_l.publish(lm)
-
-        self._dof_state[dof].modified = False
-        self._status = (
-            f"✓ Sent {DOF_NAMES[dof]} gains  "
-            f"Kp={g['kp']:.3f} Ki={g['ki']:.3f} Kd={g['kd']:.3f}"
-        )
+    def send_gains(self, dof: int):
+        req = SetParameters.Request(parameters=self._build_dof_params(dof))
+        ok = self._call_threaded(self._cli_set_params, req)
+        g = self._dof_state[dof].gains
+        if ok:
+            self._dof_state[dof].modified = False
+            self._status = (
+                f"✓ Sent {DOF_NAMES[dof]} gains  "
+                f"Kp={g['kp']:.3f} Ki={g['ki']:.3f} Kd={g['kd']:.3f}"
+            )
+        else:
+            self._status = f"✗ Failed sending {DOF_NAMES[dof]} params"
 
     def send_all_gains(self):
+        params = []
         for d in range(DOF_COUNT):
-            self.send_gains(d)
-        self._status = "✓ All gains sent"
+            params.extend(self._build_dof_params(d))
+        req = SetParameters.Request(parameters=params)
+        if self._call_threaded(self._cli_set_params, req):
+            for d in range(DOF_COUNT):
+                self._dof_state[d].modified = False
+            self._status = "✓ All gains sent"
+        else:
+            self._status = "✗ Failed sending all gains"
 
     def set_mode(self, dof: int, mode: int):
-        if mode == ControlMode.CLOSED_LOOP and not DOF_FEEDBACK[dof]:
+        if mode == SetControlMode.Request.CLOSED_LOOP and not DOF_FEEDBACK[dof]:
             self._status = (f"✗ {DOF_NAMES[dof]} has no position feedback — "
                             f"closed-loop blocked")
             return
-        m = ControlMode()
-        m.dof  = dof
-        m.mode = mode
-        self._pub_mode.publish(m)
+        req = SetControlMode.Request(dof=dof, mode=mode, apply_all=False)
+        if not self._call_threaded(self._cli_mode, req):
+            self._status = "✗ /pecka_tvmc/set_control_mode unavailable"
+            return
         with self._lock:
             self._dof_state[dof].mode = mode
-        tag = "CLOSED-LOOP" if mode == ControlMode.CLOSED_LOOP else "OPEN-LOOP"
+        tag = "CLOSED-LOOP" if mode == SetControlMode.Request.CLOSED_LOOP else "OPEN-LOOP"
         self._status = f"✓ {DOF_NAMES[dof]} → {tag}"
 
     def set_target(self, dof: int, target: float):
@@ -334,9 +359,13 @@ class PidTuner(Node):
         c = Command()
         c.command = Command.RESET_THRUSTERS
         self._pub_cmd.publish(c)
+        self._call_threaded(
+            self._cli_mode,
+            SetControlMode.Request(dof=0, mode=SetControlMode.Request.OPEN_LOOP, apply_all=True),
+        )
         for d in range(DOF_COUNT):
             with self._lock:
-                self._dof_state[d].mode = ControlMode.OPEN_LOOP
+                self._dof_state[d].mode = SetControlMode.Request.OPEN_LOOP
         self._status = "✓ All thrusters reset"
 
     # ── Field navigation ──────────────────────────────────────────────────────
@@ -419,7 +448,7 @@ class PidTuner(Node):
         tabs = ""
         for i, name in enumerate(DOF_NAMES):
             has_fb  = DOF_FEEDBACK[i]
-            mode_ch = "C" if dof_states[i].mode == ControlMode.CLOSED_LOOP else "O"
+            mode_ch = "C" if dof_states[i].mode == SetControlMode.Request.CLOSED_LOOP else "O"
             mod_ch  = "*" if dof_states[i].modified else " "
             fb_ch   = "" if has_fb else "!"      # "!" = no feedback warning
             label   = f" [{i+1}]{name}({mode_ch}){mod_ch}{fb_ch} "
@@ -438,7 +467,7 @@ class PidTuner(Node):
 
         if has_fb:
             mode_tag = (s(GR, B) + "CLOSED ◉" + R
-                        if ds.mode == ControlMode.CLOSED_LOOP
+                        if ds.mode == SetControlMode.Request.CLOSED_LOOP
                         else s(DIM) + "OPEN ○" + R)
         else:
             mode_tag = s(RD) + "NO FEEDBACK — open-loop only" + R
@@ -507,7 +536,7 @@ class PidTuner(Node):
 
             if not fb:
                 mode_r = s(RD) + "n/f" + R
-            elif di.mode == ControlMode.CLOSED_LOOP:
+            elif di.mode == SetControlMode.Request.CLOSED_LOOP:
                 mode_r = s(GR) + "CLO" + R
             else:
                 mode_r = s(DIM) + "OPN" + R
@@ -595,10 +624,10 @@ class PidTuner(Node):
                     self.adjust_field(-10)
 
                 elif ch in ("s", "S"):
-                    self.set_mode(self._selected_dof, ControlMode.CLOSED_LOOP)
+                    self.set_mode(self._selected_dof, SetControlMode.Request.CLOSED_LOOP)
 
                 elif ch in ("o", "O"):
-                    self.set_mode(self._selected_dof, ControlMode.OPEN_LOOP)
+                    self.set_mode(self._selected_dof, SetControlMode.Request.OPEN_LOOP)
 
                 elif ch in ("t", "T"):
                     dof = self._selected_dof

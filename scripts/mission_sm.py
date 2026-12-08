@@ -26,10 +26,12 @@ from rclpy.node import Node
 from rclpy.qos import (QoSProfile, ReliabilityPolicy, DurabilityPolicy,
                        HistoryPolicy)
 
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
 from std_msgs.msg import Int32MultiArray
-from pecka_tvmc.msg import (Command, ControlMode, DoF, PidConstants,
-                            PidLimits, SensorData, TargetPoint, Thrust,
+from pecka_tvmc.msg import (Command, DoF, SensorData, TargetPoint, Thrust,
                             ThrustVector)
+from pecka_tvmc.srv import SetControlMode
 
 
 DOF_KEYS = ("surge", "sway", "heave", "roll", "pitch", "yaw")
@@ -529,15 +531,15 @@ class MissionSMNode(Node):
             durability=DurabilityPolicy.VOLATILE,
         )
 
-        self._pub_thrust = self.create_publisher(Thrust, "pecka_tvmc/control/thrust", cmd_qos)
-        self._pub_mode = self.create_publisher(ControlMode, "pecka_tvmc/control/control_mode", cmd_qos)
-        self._pub_target = self.create_publisher(TargetPoint, "pecka_tvmc/control/target_point", cmd_qos)
-        self._pub_pid_k = self.create_publisher(PidConstants, "pecka_tvmc/control/pid_constants", cmd_qos)
-        self._pub_pid_l = self.create_publisher(PidLimits, "pecka_tvmc/control/pid_limits", cmd_qos)
-        self._pub_cmd = self.create_publisher(Command, "pecka_tvmc/control/command", cmd_qos)
+        self._pub_thrust = self.create_publisher(Thrust, "/pecka_tvmc/thrust_cmd", cmd_qos)
+        self._pub_target = self.create_publisher(TargetPoint, "/pecka_tvmc/target_point", cmd_qos)
+        self._pub_cmd = self.create_publisher(Command, "/pecka_tvmc/command", cmd_qos)
+
+        self._cli_mode = self.create_client(SetControlMode, "/pecka_tvmc/set_control_mode")
+        self._cli_params = self.create_client(SetParameters, "/motion_controller/set_parameters")
 
         self.create_subscription(SensorData, "/pecka_tvmc/sensor_data", self._on_sensor, sensor_qos)
-        self.create_subscription(ThrustVector, "pecka_tvmc/thrust", self._on_thrust_fb, sensor_qos)
+        self.create_subscription(ThrustVector, "/pecka_tvmc/thrust", self._on_thrust_fb, sensor_qos)
         self.create_subscription(Int32MultiArray, "/control/pwm", self._on_pwm_fb, sensor_qos)
 
         self._timer = self.create_timer(0.05, self._on_tick)  # 20 Hz
@@ -580,29 +582,38 @@ class MissionSMNode(Node):
         self.tel.pwm_fb = list(msg.data)
 
     def _seed_pid_and_modes(self) -> None:
+        param_fields = (
+            "kp", "ki", "kd", "ko", "acceptable_error",
+            "output_min", "output_max", "integral_min", "integral_max",
+        )
+        params: list[Parameter] = []
         for dof in CLOSED_LOOP_DOFS:
             sect = self._pid_yaml_data.get(dof)
             if sect:
-                self._pub_pid_k.publish(PidConstants(
-                    dof=dof,
-                    kp=float(sect.get("kp", 1.0)),
-                    ki=float(sect.get("ki", 0.0)),
-                    kd=float(sect.get("kd", 0.0)),
-                    acceptable_error=float(sect.get("acceptable_error", 0.05)),
-                    ko=float(sect.get("ko", 0.0)),
-                ))
-                self._pub_pid_l.publish(PidLimits(
-                    dof=dof,
-                    output_min=float(sect.get("output_min", -80.0)),
-                    output_max=float(sect.get("output_max", 80.0)),
-                    integral_min=float(sect.get("integral_min", -20.0)),
-                    integral_max=float(sect.get("integral_max", 20.0)),
-                ))
-            self._pub_mode.publish(ControlMode(dof=dof, mode=ControlMode.CLOSED_LOOP))
+                pfx = f"pid.{DOF_KEYS[dof]}."
+                for field in param_fields:
+                    if field in sect:
+                        params.append(Parameter(
+                            name=pfx + field,
+                            value=ParameterValue(
+                                type=ParameterType.PARAMETER_DOUBLE,
+                                double_value=float(sect[field]),
+                            ),
+                        ))
+        def _apply_modes() -> None:
+            for dof in CLOSED_LOOP_DOFS:
+                self._cli_mode.call_async(SetControlMode.Request(
+                    dof=dof, mode=SetControlMode.Request.CLOSED_LOOP, apply_all=False))
+            for dof in (DoF.SURGE, DoF.SWAY):
+                self._cli_mode.call_async(SetControlMode.Request(
+                    dof=dof, mode=SetControlMode.Request.OPEN_LOOP, apply_all=False))
+                self._pub_thrust.publish(Thrust(dof=dof, thrust=0.0))
 
-        for dof in (DoF.SURGE, DoF.SWAY):
-            self._pub_mode.publish(ControlMode(dof=dof, mode=ControlMode.OPEN_LOOP))
-            self._pub_thrust.publish(Thrust(dof=dof, thrust=0.0))
+        if params and self._cli_params.service_is_ready():
+            fut = self._cli_params.call_async(SetParameters.Request(parameters=params))
+            fut.add_done_callback(lambda _f: _apply_modes())
+        else:
+            _apply_modes()
 
     def _publish_output(self, out: MissionOutput) -> None:
         if out.safe_stop:
@@ -610,6 +621,8 @@ class MissionSMNode(Node):
             return
         if out.closed_loop_dofs:
             if not self._configured_dofs:
+                if not self._cli_mode.service_is_ready():
+                    return
                 self._seed_pid_and_modes()
                 self._configured_dofs = True
             for dof, tgt in out.targets.items():
@@ -698,8 +711,6 @@ class MissionSMNode(Node):
         self._stopped = True
         for dof in (DoF.SURGE, DoF.SWAY):
             self._pub_thrust.publish(Thrust(dof=dof, thrust=0.0))
-        for dof in ALL_DOFS:
-            self._pub_mode.publish(ControlMode(dof=dof, mode=ControlMode.OPEN_LOOP))
         self._pub_cmd.publish(Command(command=Command.RESET_THRUSTERS))
 
 

@@ -47,9 +47,23 @@ ROS 2 Humble port of `auvsociety/tvmc` + `tvmc-msg`, merged into one package.
 
 | Node | What it does |
 |---|---|
-| `ImuBridgeNode` | Subscribes to `sensor_msgs/Imu` from xsens driver, converts quaternion → RPY (degrees, NED), publishes `SensorData`, feeds `CurrentPoint` to PID loop, broadcasts TF2 |
-| `MotionControllerNode` | 100 Hz 6-DoF PID loop, thruster allocation, watchdog timers, all gains as live parameters |
-| `PwmBridgeNode` | Converts normalised thrust (−100…+100) → PWM µs via T200/T100 CSV lookup table, publishes `Int32MultiArray` to `/control/pwm` for ESP32 |
+| `ImuBridgeNode` | Subscribes to `/imu/data` (`sensor_msgs/Imu`) and `/sensors/depth` (`std_msgs/Float32`), converts quaternion → RPY (degrees, NED), publishes unified `/pecka_tvmc/sensor_data`, broadcasts TF2 |
+| `MotionControllerNode` | Subscribes to `/pecka_tvmc/sensor_data`, runs 100 Hz 6-DoF PID loop + thruster allocation, publishes `/pecka_tvmc/thrust` (`ThrustVector`), exposes `/pecka_tvmc/set_control_mode` + ROS 2 PID params |
+| `PwmBridgeNode` | Subscribes to `/pecka_tvmc/thrust`, converts normalised thrust (−100…+100) → PWM µs via T200/T100 CSV lookup table, publishes `Int32MultiArray` to `/control/pwm` for ESP32 |
+
+### ROS 2 Topics, Service & Parameters
+| Interface | Type | Direction |
+|---|---|---|
+| `/imu/data` | `sensor_msgs/Imu` | Xsens driver → `imu_bridge` |
+| `/sensors/depth` | `std_msgs/Float32` | ESP32 → `imu_bridge` |
+| `/pecka_tvmc/sensor_data` | `pecka_tvmc/SensorData` | `imu_bridge` → `motion_controller` & tools |
+| `/pecka_tvmc/thrust_cmd` | `pecka_tvmc/Thrust` | Tools / mission → `motion_controller` |
+| `/pecka_tvmc/target_point` | `pecka_tvmc/TargetPoint` | Tools / mission → `motion_controller` |
+| `/pecka_tvmc/command` | `pecka_tvmc/Command` | Tools / mission → `motion_controller` |
+| `/pecka_tvmc/thrust` | `pecka_tvmc/ThrustVector` | `motion_controller` → `pwm_bridge` & tools |
+| `/control/pwm` | `std_msgs/Int32MultiArray` | `pwm_bridge` (or `thruster_test.py`) → ESP32 |
+| `/pecka_tvmc/set_control_mode` | `pecka_tvmc/srv/SetControlMode` | Set DoF `CLOSED_LOOP` / `OPEN_LOOP` |
+| `/motion_controller` params | ROS 2 parameters | Live PID gains/limits (`pid.<dof>.*`) |
 
 ---
 
@@ -251,7 +265,7 @@ ros2 param dump /motion_controller   # save current state
 | File | Purpose |
 |---|---|
 | `config/config.json` | Thruster count, allocation vectors, deadband, T200/T100 thrust→PWM map paths |
-| `config/pid_params.yaml` | Default PID gains for all 6 DoFs, watchdog timeouts, IMU topic |
+| `config/pid_params.yaml` | Default PID gains for all 6 DoFs, watchdog timeouts |
 | `config/imu_params.yaml` | IMU mounting offsets (x, y, z, roll, pitch, yaw) |
 | `config/t200.csv` | Blue Robotics T200 thrust (kgf) → PWM (µs) at 12 V |
 | `config/t100.csv` | Blue Robotics T100 thrust (kgf) → PWM (µs) |
