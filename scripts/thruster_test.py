@@ -303,35 +303,33 @@ class ThrusterTester(Node):
                             else f"✓ {label.capitalize()} sweep done")
 
     def run(self) -> None:
-        held       = None
-        held_until = 0.0
-        HOLD_GRACE = 0.5
-        dt         = 1.0 / FPS
-        last_draw  = 0.0
+        held           = None
+        held_until     = 0.0
+        HOLD_GRACE     = 0.65   # > typical 500 ms OS initial key-repeat delay
+        KEEPALIVE_SEC  = 0.15   # keeps ESP32 THRUST_TIMEOUT_MS fed while holding
+        dt             = 1.0 / FPS
+        last_draw      = 0.0
+        last_keepalive = 0.0
 
         os.write(sys.stdout.fileno(), (CLS + HC).encode())
 
         with KB() as kb:
             while self._running and rclpy.ok():
-                ch = kb.read(timeout=dt)
+                ch  = kb.read(timeout=dt)
+                now = time.monotonic()
 
-                if ch is None:
-                    if held is not None and time.monotonic() > held_until:
-                        held = None
-                        self._pub_neutral()
-                        with self._lock:
-                            self._status = "Released — all neutral"
-                else:
+                if ch is not None:
                     if ch in ("ESC", "q", "Q", "\x03", "\x04"):
                         break
 
                     elif ch.isdigit():
                         idx = int(ch) - 1
                         if 0 <= idx < self._n:
-                            held_until = time.monotonic() + HOLD_GRACE
+                            held_until = now + HOLD_GRACE
                             if held != ch:
                                 held = ch
                                 self._spin(idx, self._pwm_test)
+                                last_keepalive = now
                                 with self._lock:
                                     self._status = (f"T{idx+1} spinning @ "
                                                     f"{self._pwm_test} µs — release to stop")
@@ -340,18 +338,26 @@ class ThrusterTester(Node):
                                 self._status = f"✗ No thruster {ch} (have 1–{self._n})"
 
                     elif ch in ("f", "F"):
+                        held = None
                         self._sweep(kb, +1)
 
                     elif ch in ("b", "B"):
+                        held = None
                         self._sweep(kb, -1)
 
                     elif ch == "+":
                         self._pwm_test = min(self._pwm_max, self._pwm_test + PWM_STEP)
+                        if held is not None:
+                            self._spin(int(held) - 1, self._pwm_test)
+                            last_keepalive = now
                         with self._lock:
                             self._status = f"Test PWM → {self._pwm_test} µs"
 
                     elif ch == "-":
                         self._pwm_test = max(self._pwm_min, self._pwm_test - PWM_STEP)
+                        if held is not None:
+                            self._spin(int(held) - 1, self._pwm_test)
+                            last_keepalive = now
                         with self._lock:
                             self._status = f"Test PWM → {self._pwm_test} µs"
 
@@ -361,7 +367,15 @@ class ThrusterTester(Node):
                         with self._lock:
                             self._status = "✓ All thrusters reset to neutral"
 
-                now = time.monotonic()
+                if held is not None and now > held_until:
+                    held = None
+                    self._pub_neutral()
+                    with self._lock:
+                        self._status = "Released — all neutral"
+                elif held is not None and (now - last_keepalive) >= KEEPALIVE_SEC:
+                    self._pub_now()
+                    last_keepalive = now
+
                 if now - last_draw >= dt:
                     _render(self._frame())
                     last_draw = now

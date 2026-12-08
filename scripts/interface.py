@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-import logging, os, re, select, signal, sys
-import termios, threading, time, tty
+import argparse, logging, os, re, select, signal, sys
+import termios, threading, time, tty, yaml
 
 import rclpy
 from rclpy.node import Node
@@ -11,11 +11,6 @@ from std_msgs.msg   import Int32MultiArray
 from pecka_tvmc.msg import (PidConstants, PidLimits, TargetPoint,
                              ControlMode, Command, SensorData,
                              ThrustVector, Thrust)
-
-# ── Kill ALL logging before anything else
-logging.disable(logging.CRITICAL)
-os.environ["RCUTILS_LOGGING_BUFFERED_STREAM"] = "1"
-os.environ["RCUTILS_LOG_SEVERITY_THRESHOLD"]  = "FATAL"
 
 # ── ANSI
 R   = "\033[0m"
@@ -70,32 +65,96 @@ def _row(content: str) -> str:
 
 # ── DoF definitions
 SURGE, SWAY, HEAVE, ROLL, PITCH, YAW = 0, 1, 2, 3, 4, 5
+DOF_KEYS     = ["surge", "sway", "heave", "roll", "pitch", "yaw"]
 DOF_NAMES    = ["SURGE", "SWAY",  "HEAVE", "ROLL",  "PITCH", "YAW"]
 DOF_UNITS    = ["N",     "N",     "m",     "°",     "°",     "°"]
 DOF_FEEDBACK = [False,   False,   True,    True,    True,    True]
 DOF_COUNT    = 6
 
+PID_FIELD_KEYS = (
+    "kp", "ki", "kd", "ko", "acceptable_error",
+    "output_min", "output_max", "integral_min", "integral_max",
+)
 
-# ── PID presets (consistent positive sign convention matching pid_params.yaml)
-HEAVE_KP       =  5.0;   HEAVE_KI  =  0.5;   HEAVE_KD  =  0.2
-HEAVE_TARGET   =  0.43
-HEAVE_DEADBAND =  0.02;  HEAVE_OFFSET = 5.0
+# Fallback presets (overridden by config/pid_params.yaml)
+_DEFAULT_PID_PRESETS: dict[int, dict[str, float]] = {
+    SURGE: {"kp": 2.0, "ki": 0.1,  "kd": 0.05, "ko": 0.0, "acceptable_error": 0.05,
+            "output_min": -100.0, "output_max": 100.0, "integral_min": -30.0, "integral_max": 30.0},
+    SWAY:  {"kp": 2.0, "ki": 0.1,  "kd": 0.05, "ko": 0.0, "acceptable_error": 0.05,
+            "output_min": -100.0, "output_max": 100.0, "integral_min": -30.0, "integral_max": 30.0},
+    HEAVE: {"kp": 5.0, "ki": 0.5,  "kd": 0.2,  "ko": 5.0, "acceptable_error": 0.02,
+            "output_min": -80.0,  "output_max": 80.0,  "integral_min": -20.0, "integral_max": 20.0},
+    ROLL:  {"kp": 1.5, "ki": 0.05, "kd": 0.1,  "ko": 0.0, "acceptable_error": 1.0,
+            "output_min": -60.0,  "output_max": 60.0,  "integral_min": -15.0, "integral_max": 15.0},
+    PITCH: {"kp": 1.5, "ki": 0.05, "kd": 0.1,  "ko": 0.0, "acceptable_error": 1.0,
+            "output_min": -60.0,  "output_max": 60.0,  "integral_min": -15.0, "integral_max": 15.0},
+    YAW:   {"kp": 3.0, "ki": 0.1,  "kd": 0.15, "ko": 0.0, "acceptable_error": 0.5,
+            "output_min": -80.0,  "output_max": 80.0,  "integral_min": -20.0, "integral_max": 20.0},
+}
+_DEFAULT_PID_TARGETS: dict[int, float] = {
+    HEAVE: 0.43,
+    PITCH: 0.0,
+    ROLL:  0.0,
+    YAW:   0.0,
+}
 
-PITCH_KP       =  1.5;   PITCH_KI  =  0.05;  PITCH_KD  =  0.1
-PITCH_TARGET   =  0.0
-PITCH_DEADBAND =  1.0
 
-ROLL_KP        =  1.5;   ROLL_KI   =  0.05;  ROLL_KD   =  0.1
-ROLL_TARGET    =  0.0;   ROLL_DEADBAND = 1.0
+def resolve_pid_params_path(explicit_path: "str | None" = None) -> "str | None":
+    """Locate pid_params.yaml from explicit arg, env var, share dir, or repo tree."""
+    candidates: list[str] = []
+    if explicit_path:
+        candidates.append(os.path.expanduser(explicit_path))
+    env_path = os.environ.get("PECKA_PID_PARAMS")
+    if env_path:
+        candidates.append(os.path.expanduser(env_path))
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        candidates.append(os.path.join(
+            get_package_share_directory("pecka_tvmc"), "config", "pid_params.yaml"))
+    except Exception:
+        pass
+    candidates.append(os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "config", "pid_params.yaml"))
 
-YAW_KP         =  3.0;   YAW_KI    =  0.1;   YAW_KD    =  0.15
-YAW_TARGET     =  0.0
-YAW_DEADBAND   =  0.5
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return os.path.realpath(path)
+    return candidates[0] if explicit_path else None
 
-PID_OUT_MIN  = -60.0
-PID_OUT_MAX  =  60.0
-PID_INT_MIN  = -20.0
-PID_INT_MAX  =  20.0
+
+def load_pid_presets(
+    yaml_path: "str | None" = None,
+) -> "tuple[dict[int, dict[str, float]], dict[int, float], str | None]":
+    """Load per-DoF PID gains/limits (and optional targets) from pid_params.yaml."""
+    presets = {d: dict(vals) for d, vals in _DEFAULT_PID_PRESETS.items()}
+    targets = dict(_DEFAULT_PID_TARGETS)
+    resolved = resolve_pid_params_path(yaml_path)
+    if not resolved or not os.path.isfile(resolved):
+        return presets, targets, None
+
+    with open(resolved, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+
+    pid_block = (
+        data.get("motion_controller", {})
+            .get("ros__parameters", {})
+            .get("pid", {})
+    )
+    if not isinstance(pid_block, dict):
+        raise ValueError(f"Expected dict at motion_controller.ros__parameters.pid in {resolved}")
+
+    for dof, key in enumerate(DOF_KEYS):
+        sect = pid_block.get(key)
+        if not isinstance(sect, dict):
+            continue
+        for field in PID_FIELD_KEYS:
+            if field in sect:
+                presets[dof][field] = float(sect[field])
+        if "target" in sect and dof in targets:
+            targets[dof] = float(sect["target"])
+
+    return presets, targets, resolved
 
 # ── Manual thrust magnitude
 MANUAL_THRUST = 50.0
@@ -143,11 +202,15 @@ class KB:
 # ── Controller node
 class ROVController(Node):
 
-    def __init__(self):
+    def __init__(self, pid_params_path: "str | None" = None):
         super().__init__("rov_controller")
 
-        self._lock       = threading.Lock()
-        self._running    = True
+        self._lock            = threading.Lock()
+        self._running         = True
+        self._pid_params_arg  = pid_params_path
+        self._pid_yaml_path:  "str | None" = None
+        self._pid_presets     = {d: dict(v) for d, v in _DEFAULT_PID_PRESETS.items()}
+        self._pid_targets     = dict(_DEFAULT_PID_TARGETS)
 
         self._thrust_cmd = [0.0] * DOF_COUNT   # commanded thrust per DoF
         self._pid_on     = [False] * DOF_COUNT  # closed-loop flags
@@ -160,7 +223,12 @@ class ROVController(Node):
         self._thrust_fb: list[float] = []
         self._pwm_fb:    list[int]   = []
 
-        self._status = "Ready — hold a key to thrust  |  h/j/k/l to toggle PID"
+        ok, detail = self._reload_pid_presets()
+        if ok and self._pid_yaml_path:
+            self._status = (f"Ready ({os.path.basename(self._pid_yaml_path)}) — "
+                            f"hold key to thrust | h/j/k/l PID")
+        else:
+            self._status = f"Ready (fallback PID: {detail}) — hold key | h/j/k/l PID"
 
         sensor_qos = QoSProfile(
             depth=10,
@@ -256,6 +324,19 @@ class ROVController(Node):
         self._pub_thrust.publish(msg)
 
     # ── PID
+    def _reload_pid_presets(self) -> "tuple[bool, str]":
+        try:
+            presets, targets, loaded_path = load_pid_presets(self._pid_params_arg)
+        except Exception as exc:
+            return False, str(exc)
+        if not loaded_path:
+            return False, "pid_params.yaml not found"
+        with self._lock:
+            self._pid_presets   = presets
+            self._pid_targets   = targets
+            self._pid_yaml_path = loaded_path
+        return True, loaded_path
+
     def pid_enable(self, dof: int):
         if not DOF_FEEDBACK[dof]:
             self._status = (f"✗ {DOF_NAMES[dof]} has no position feedback — "
@@ -265,42 +346,31 @@ class ROVController(Node):
         # Zero manual thrust for this DoF only before handing over to PID
         self.release_thrust(dof)
 
-        # Build preset for this DoF — all numeric fields explicitly float
-        if dof == HEAVE:
-            k  = PidConstants(dof=dof, kp=HEAVE_KP, ki=HEAVE_KI, kd=HEAVE_KD,
-                              acceptable_error=HEAVE_DEADBAND, ko=HEAVE_OFFSET)
-            lm = PidLimits(dof=dof,
-                           output_min=PID_OUT_MIN,  output_max=PID_OUT_MAX,
-                           integral_min=PID_INT_MIN, integral_max=PID_INT_MAX)
-            t  = TargetPoint(dof=dof, target=HEAVE_TARGET)
+        ok, detail = self._reload_pid_presets()
+        with self._lock:
+            preset = dict(self._pid_presets.get(dof, {}))
+            tgt    = self._pid_targets.get(dof)
 
-        elif dof == PITCH:
-            k  = PidConstants(dof=dof, kp=PITCH_KP, ki=PITCH_KI, kd=PITCH_KD,
-                              acceptable_error=PITCH_DEADBAND, ko=0.0)
-            lm = PidLimits(dof=dof,
-                           output_min=PID_OUT_MIN,  output_max=PID_OUT_MAX,
-                           integral_min=PID_INT_MIN, integral_max=PID_INT_MAX)
-            t  = TargetPoint(dof=dof, target=PITCH_TARGET)
-
-        elif dof == ROLL:
-            k  = PidConstants(dof=dof, kp=ROLL_KP, ki=ROLL_KI, kd=ROLL_KD,
-                              acceptable_error=ROLL_DEADBAND, ko=0.0)
-            lm = PidLimits(dof=dof,
-                           output_min=PID_OUT_MIN,  output_max=PID_OUT_MAX,
-                           integral_min=PID_INT_MIN, integral_max=PID_INT_MAX)
-            t  = TargetPoint(dof=dof, target=ROLL_TARGET)
-
-        elif dof == YAW:
-            k  = PidConstants(dof=dof, kp=YAW_KP, ki=YAW_KI, kd=YAW_KD,
-                              acceptable_error=YAW_DEADBAND, ko=0.0)
-            lm = PidLimits(dof=dof,
-                           output_min=PID_OUT_MIN,  output_max=PID_OUT_MAX,
-                           integral_min=PID_INT_MIN, integral_max=PID_INT_MAX)
-            t  = TargetPoint(dof=dof, target=YAW_TARGET)
-
-        else:
+        if not preset or tgt is None:
             self._status = f"✗ No PID preset for {DOF_NAMES[dof]}"
             return
+
+        k = PidConstants(
+            dof=dof,
+            kp=float(preset["kp"]),
+            ki=float(preset["ki"]),
+            kd=float(preset["kd"]),
+            acceptable_error=float(preset["acceptable_error"]),
+            ko=float(preset["ko"]),
+        )
+        lm = PidLimits(
+            dof=dof,
+            output_min=float(preset["output_min"]),
+            output_max=float(preset["output_max"]),
+            integral_min=float(preset["integral_min"]),
+            integral_max=float(preset["integral_max"]),
+        )
+        t = TargetPoint(dof=dof, target=float(tgt))
 
         self._pub_pid_k.publish(k)
         self._pub_pid_l.publish(lm)
@@ -313,7 +383,11 @@ class ROVController(Node):
 
         with self._lock:
             self._pid_on[dof] = True
-        self._status = f"✓ {DOF_NAMES[dof]} PID enabled"
+        if ok:
+            self._status = (f"✓ {DOF_NAMES[dof]} PID enabled "
+                            f"(kp={k.kp:g}, ki={k.ki:g}, kd={k.kd:g}, tgt={t.target:g})")
+        else:
+            self._status = f"✓ {DOF_NAMES[dof]} PID enabled (cached; {detail})"
 
     def pid_disable(self, dof: int):
         m = ControlMode()
@@ -348,15 +422,17 @@ class ROVController(Node):
     # ── Frame builder
     def _frame(self, held_keys: "dict[str, float]") -> str:
         with self._lock:
-            thrust_cmd = list(self._thrust_cmd)
-            pid_on     = list(self._pid_on)
-            depth      = self._depth
-            roll       = self._roll
-            pitch      = self._pitch
-            yaw        = self._yaw
-            thrust_fb  = list(self._thrust_fb)
-            pwm_fb     = list(self._pwm_fb)
-            status     = self._status
+            thrust_cmd  = list(self._thrust_cmd)
+            pid_on      = list(self._pid_on)
+            pid_presets = {d: dict(v) for d, v in self._pid_presets.items()}
+            pid_targets = dict(self._pid_targets)
+            depth       = self._depth
+            roll        = self._roll
+            pitch       = self._pitch
+            yaw         = self._yaw
+            thrust_fb   = list(self._thrust_fb)
+            pwm_fb      = list(self._pwm_fb)
+            status      = self._status
 
         now = time.monotonic()
         active_dofs = {KEY_THRUST[k][0]
@@ -410,9 +486,7 @@ class ROVController(Node):
             else:
                 cur_map = {HEAVE: depth, ROLL: roll,
                            PITCH: pitch, YAW:  yaw}
-                tgt_map = {HEAVE: HEAVE_TARGET, PITCH: PITCH_TARGET,
-                           ROLL:  ROLL_TARGET,  YAW:   YAW_TARGET}
-                tgt_v = tgt_map.get(i, 0.0)
+                tgt_v = pid_targets.get(i, 0.0)
                 cur_v = cur_map.get(i, 0.0)
                 tgt_p = f"{tgt_v:>+8.3f}"                # 8
                 cur_p = f"{cur_v:>+8.3f}"                # 8
@@ -445,8 +519,7 @@ class ROVController(Node):
             if not fb:
                 cur_c = DIM
             elif is_pid:
-                dband = {HEAVE: HEAVE_DEADBAND, PITCH: PITCH_DEADBAND,
-                         ROLL:  ROLL_DEADBAND,  YAW:   YAW_DEADBAND}.get(i, 1.0)
+                dband = pid_presets.get(i, {}).get("acceptable_error", 1.0)
                 err = (tgt_v - cur_v + 180.0) % 360.0 - 180.0 if i in (ROLL, PITCH, YAW) else (tgt_v - cur_v)
                 cur_c = GR if abs(err) <= dband else WH
             else:
@@ -586,11 +659,20 @@ class ROVController(Node):
 
 # ── Entry point
 def main():
+    parser = argparse.ArgumentParser(description="pecka_tvmc manual ROV controller")
+    parser.add_argument(
+        "--pid-params",
+        default=None,
+        help="Optional path to pid_params.yaml (defaults to package config/pid_params.yaml)",
+    )
+    args, ros_args = parser.parse_known_args()
+
+    logging.disable(logging.CRITICAL)
     os.environ["RCUTILS_LOGGING_BUFFERED_STREAM"] = "1"
     os.environ["RCUTILS_LOG_SEVERITY_THRESHOLD"]  = "FATAL"
 
-    rclpy.init(args=sys.argv)
-    node = ROVController()
+    rclpy.init(args=[sys.argv[0], *ros_args])
+    node = ROVController(pid_params_path=args.pid_params)
 
     def _sig(_s, _f): node._running = False
     signal.signal(signal.SIGINT,  _sig)

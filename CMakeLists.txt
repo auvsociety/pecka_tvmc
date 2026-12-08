@@ -130,6 +130,7 @@ install(PROGRAMS
   scripts/thruster_test.py
   scripts/pid_tuner.py
   scripts/interface.py
+  scripts/mission_sm.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -147,6 +148,10 @@ if(BUILD_TESTING)
   )
   ament_target_dependencies(test_pecka_tvmc
     rclcpp rclcpp_components std_msgs sensor_msgs geometry_msgs tf2 tf2_ros tf2_geometry_msgs
+  )
+  add_test(
+    NAME test_pecka_scripts
+    COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/test -p "test_*.py" -v
   )
 endif()
 
