@@ -38,12 +38,12 @@ from pecka_tvmc.srv import SetControlMode
 DEPTH_TARGET_M   = 0.22   # Heave PID target depth in metres (pool max: 0.28 m)
 HEAVE_SETTLE_SEC = 2.0    # Time to engage Heave PID before Surge 1 starts (s)
 SURGE_1_SEC      = 10.0   # First forward Surge leg duration (s)
-YAW_SEC          = 2.0    # Open-loop Yaw turn duration (s)
-SURGE_2_SEC      = 6.0    # Second forward Surge leg duration (s)
-HOLD_AFTER_SEC   = 0.0    # Final Heave-hold duration (s); 0.0 = hold until Ctrl-C
+YAW_SEC          = 5.0    # Open-loop Yaw turn duration (s)
+SURGE_2_SEC      = 10.0    # Second forward Surge leg duration (s)
+HOLD_AFTER_SEC   = 10.0    # Final Heave-hold duration (s); 0.0 = hold until Ctrl-C
 
 SURGE_THRUST     = 35.0   # Forward Surge thrust [-100..+100]
-YAW_THRUST       = 35.0   # Open-loop Yaw thrust [-100..+100]
+YAW_THRUST       = 40.0   # Open-loop Yaw thrust [-100..+100]
 # =============================================================================
 
 

@@ -24,7 +24,7 @@ motion_controller:
         kp: 200.0
         ki: 10.0
         kd: 45.0
-        ko: 35.0          # measured from hover trim (~14% thruster @ 0.4 vector)
+        ko: 30.0          # measured from hover trim (~14% thruster @ 0.4 vector)
         acceptable_error: 0.03   # metres
         derivative_n: 10.0
         output_min: -100.0
