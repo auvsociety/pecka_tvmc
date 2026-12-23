@@ -13,8 +13,10 @@
 #include "pecka_tvmc/thruster_config.hpp"
 #include "pecka_tvmc/msg/command.hpp"
 #include "pecka_tvmc/msg/do_f.hpp"
+#include "pecka_tvmc/msg/multi_dof_thrust.hpp"
 #include "pecka_tvmc/msg/sensor_data.hpp"
 #include "pecka_tvmc/msg/target_point.hpp"
+#include "pecka_tvmc/msg/thrust.hpp"
 #include "pecka_tvmc/msg/thrust_vector.hpp"
 #include "pecka_tvmc/srv/set_control_mode.hpp"
 #include "std_msgs/msg/int32_multi_array.hpp"
@@ -292,6 +294,221 @@ TEST(MotionControllerTest, SensorDataDepthValidDrivesHeaveAndResetsSafely) {
   }
   for (float v : latest_thrust) {
     EXPECT_FLOAT_EQ(v, 0.0f);
+  }
+}
+
+TEST(MotionControllerTest, MultiDofThrustSimultaneousWithClosedLoopHeave) {
+  int argc = 0;
+  rclcpp::init(argc, nullptr);
+  struct RclcppGuard {
+    ~RclcppGuard() { if (rclcpp::ok()) rclcpp::shutdown(); }
+  } guard;
+
+  rclcpp::NodeOptions mc_opts;
+  mc_opts.parameter_overrides({
+      rclcpp::Parameter("config_path", std::string(PECKA_TEST_CONFIG_PATH)),
+      rclcpp::Parameter("control_loop_hz", 50.0),
+      rclcpp::Parameter("imu_timeout_sec", 2.0),
+      rclcpp::Parameter("setpoint_timeout_sec", 2.0),
+      rclcpp::Parameter("open_loop_timeout_sec", 1.0),
+      rclcpp::Parameter("pid.heave.kp", 10.0),
+      rclcpp::Parameter("pid.heave.ki", 0.0),
+      rclcpp::Parameter("pid.heave.kd", 0.0),
+      rclcpp::Parameter("pid.heave.ko", 0.0),
+  });
+  auto mc = std::make_shared<pecka_tvmc::MotionControllerNode>(mc_opts);
+  auto tester = std::make_shared<rclcpp::Node>("mc_multidof_driver");
+
+  std::vector<float> latest_thrust;
+  auto sub_tv = tester->create_subscription<pecka_tvmc::msg::ThrustVector>(
+      "/pecka_tvmc/thrust", rclcpp::QoS(50).reliable(),
+      [&](pecka_tvmc::msg::ThrustVector::SharedPtr msg) {
+        latest_thrust = msg->thrust;
+      });
+  auto pub_sd = tester->create_publisher<pecka_tvmc::msg::SensorData>(
+      "/pecka_tvmc/sensor_data", rclcpp::QoS(10).best_effort());
+  auto pub_tgt = tester->create_publisher<pecka_tvmc::msg::TargetPoint>(
+      "/pecka_tvmc/target_point", rclcpp::QoS(50).reliable());
+  auto pub_multi = tester->create_publisher<pecka_tvmc::msg::MultiDofThrust>(
+      "/pecka_tvmc/multi_dof_thrust", rclcpp::QoS(50).reliable());
+  auto cli_mode = tester->create_client<pecka_tvmc::srv::SetControlMode>(
+      "/pecka_tvmc/set_control_mode");
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(mc);
+  exec.add_node(tester);
+  ASSERT_TRUE(cli_mode->wait_for_service(std::chrono::seconds(1)));
+
+  // Enable Heave PID
+  auto req = std::make_shared<pecka_tvmc::srv::SetControlMode::Request>();
+  req->dof = pecka_tvmc::msg::DoF::HEAVE;
+  req->mode = pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP;
+  req->apply_all = false;
+  auto fut = cli_mode->async_send_request(req);
+  while (fut.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
+    exec.spin_some();
+  }
+  ASSERT_TRUE(fut.get()->success);
+
+  pecka_tvmc::msg::TargetPoint tgt;
+  tgt.dof = pecka_tvmc::msg::DoF::HEAVE;
+  tgt.target = 1.0f;
+  pub_tgt->publish(tgt);
+
+  pecka_tvmc::msg::SensorData sd;
+  sd.depth = 0.0f;
+  sd.depth_valid = true;
+  pub_sd->publish(sd);
+
+  // Send simultaneous Surge=40 + Yaw=30 atomically
+  pecka_tvmc::msg::MultiDofThrust mcmd;
+  mcmd.thrust = {40.0f, 0.0f, 0.0f, 0.0f, 0.0f, 30.0f};
+  mcmd.active_mask = pecka_tvmc::msg::MultiDofThrust::ALL_MASK;
+  mcmd.clear_unmasked = true;
+  pub_multi->publish(mcmd);
+
+  for (int i = 0; i < 6; ++i) {
+    pub_sd->publish(sd);
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+
+  const auto cfg = pecka_tvmc::loadThrusterConfig(PECKA_TEST_CONFIG_PATH);
+  ASSERT_EQ(latest_thrust.size(), 6u);
+  for (size_t i = 0; i < 6; ++i) {
+    const float expected =
+        40.0f * cfg.vectors.surge[i] +
+        30.0f * cfg.vectors.yaw[i] +
+        10.0f * cfg.vectors.heave[i];
+    EXPECT_NEAR(latest_thrust[i], expected, 1e-2f) << "thruster " << i;
+  }
+
+  // Partial update: update Surge=20 only with clear_unmasked=false -> Yaw=30 persists
+  pecka_tvmc::msg::MultiDofThrust partial;
+  partial.thrust = {20.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  partial.active_mask = pecka_tvmc::msg::MultiDofThrust::SURGE_MASK;
+  partial.clear_unmasked = false;
+  pub_multi->publish(partial);
+
+  for (int i = 0; i < 5; ++i) {
+    pub_sd->publish(sd);
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  for (size_t i = 0; i < 6; ++i) {
+    const float expected =
+        20.0f * cfg.vectors.surge[i] +
+        30.0f * cfg.vectors.yaw[i] +
+        10.0f * cfg.vectors.heave[i];
+    EXPECT_NEAR(latest_thrust[i], expected, 1e-2f) << "partial thruster " << i;
+  }
+
+  // Partial update with clear_unmasked=true -> Yaw zeroes, Heave PID stays active
+  partial.clear_unmasked = true;
+  pub_multi->publish(partial);
+  for (int i = 0; i < 5; ++i) {
+    pub_sd->publish(sd);
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  for (size_t i = 0; i < 6; ++i) {
+    const float expected =
+        20.0f * cfg.vectors.surge[i] +
+        10.0f * cfg.vectors.heave[i];
+    EXPECT_NEAR(latest_thrust[i], expected, 1e-2f) << "cleared thruster " << i;
+  }
+}
+
+TEST(MotionControllerTest, PerDofOpenLoopTimeoutZeroesStaleDofOnly) {
+  int argc = 0;
+  rclcpp::init(argc, nullptr);
+  struct RclcppGuard {
+    ~RclcppGuard() { if (rclcpp::ok()) rclcpp::shutdown(); }
+  } guard;
+
+  rclcpp::NodeOptions mc_opts;
+  mc_opts.parameter_overrides({
+      rclcpp::Parameter("config_path", std::string(PECKA_TEST_CONFIG_PATH)),
+      rclcpp::Parameter("control_loop_hz", 100.0),
+      rclcpp::Parameter("imu_timeout_sec", 2.0),
+      rclcpp::Parameter("setpoint_timeout_sec", 2.0),
+      rclcpp::Parameter("open_loop_timeout_sec", 0.08),
+      rclcpp::Parameter("pid.heave.kp", 10.0),
+      rclcpp::Parameter("pid.heave.ki", 0.0),
+      rclcpp::Parameter("pid.heave.kd", 0.0),
+      rclcpp::Parameter("pid.heave.ko", 0.0),
+  });
+  auto mc = std::make_shared<pecka_tvmc::MotionControllerNode>(mc_opts);
+  auto tester = std::make_shared<rclcpp::Node>("mc_ttl_driver");
+
+  std::vector<float> latest_thrust;
+  auto sub_tv = tester->create_subscription<pecka_tvmc::msg::ThrustVector>(
+      "/pecka_tvmc/thrust", rclcpp::QoS(50).reliable(),
+      [&](pecka_tvmc::msg::ThrustVector::SharedPtr msg) {
+        latest_thrust = msg->thrust;
+      });
+  auto pub_sd = tester->create_publisher<pecka_tvmc::msg::SensorData>(
+      "/pecka_tvmc/sensor_data", rclcpp::QoS(10).best_effort());
+  auto pub_tgt = tester->create_publisher<pecka_tvmc::msg::TargetPoint>(
+      "/pecka_tvmc/target_point", rclcpp::QoS(50).reliable());
+  auto pub_thr = tester->create_publisher<pecka_tvmc::msg::Thrust>(
+      "/pecka_tvmc/thrust_cmd", rclcpp::QoS(50).reliable());
+  auto pub_multi = tester->create_publisher<pecka_tvmc::msg::MultiDofThrust>(
+      "/pecka_tvmc/multi_dof_thrust", rclcpp::QoS(50).reliable());
+  auto cli_mode = tester->create_client<pecka_tvmc::srv::SetControlMode>(
+      "/pecka_tvmc/set_control_mode");
+
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(mc);
+  exec.add_node(tester);
+  ASSERT_TRUE(cli_mode->wait_for_service(std::chrono::seconds(1)));
+
+  auto req = std::make_shared<pecka_tvmc::srv::SetControlMode::Request>();
+  req->dof = pecka_tvmc::msg::DoF::HEAVE;
+  req->mode = pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP;
+  req->apply_all = false;
+  auto fut = cli_mode->async_send_request(req);
+  while (fut.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready) {
+    exec.spin_some();
+  }
+  ASSERT_TRUE(fut.get()->success);
+
+  pecka_tvmc::msg::TargetPoint tgt;
+  tgt.dof = pecka_tvmc::msg::DoF::HEAVE;
+  tgt.target = 1.0f;
+  pub_tgt->publish(tgt);
+
+  pecka_tvmc::msg::SensorData sd;
+  sd.depth = 0.0f;
+  sd.depth_valid = true;
+  pub_sd->publish(sd);
+
+  // Initial simultaneous Surge=40 + Yaw=30
+  pecka_tvmc::msg::MultiDofThrust mcmd;
+  mcmd.thrust = {40.0f, 0.0f, 0.0f, 0.0f, 0.0f, 30.0f};
+  mcmd.active_mask = pecka_tvmc::msg::MultiDofThrust::ALL_MASK;
+  mcmd.clear_unmasked = true;
+  pub_multi->publish(mcmd);
+  exec.spin_some();
+
+  // Keep refreshing ONLY SURGE for 160 ms (> 80 ms TTL); YAW must expire to 0
+  pecka_tvmc::msg::Thrust surge_only;
+  surge_only.dof = pecka_tvmc::msg::DoF::SURGE;
+  surge_only.thrust = 40.0f;
+  for (int i = 0; i < 8; ++i) {
+    pub_sd->publish(sd);
+    pub_thr->publish(surge_only);
+    exec.spin_some();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+
+  const auto cfg = pecka_tvmc::loadThrusterConfig(PECKA_TEST_CONFIG_PATH);
+  ASSERT_EQ(latest_thrust.size(), 6u);
+  for (size_t i = 0; i < 6; ++i) {
+    const float expected =
+        40.0f * cfg.vectors.surge[i] +
+        10.0f * cfg.vectors.heave[i];
+    EXPECT_NEAR(latest_thrust[i], expected, 1e-2f) << "ttl thruster " << i;
   }
 }
 

@@ -37,6 +37,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Command.msg"
   "msg/TargetPoint.msg"
   "msg/Thrust.msg"
+  "msg/MultiDofThrust.msg"
   "msg/SensorData.msg"
   "msg/ThrustVector.msg"
   "srv/SetControlMode.srv"
