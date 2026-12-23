@@ -248,5 +248,41 @@ class TestTimedRunStateMachine(unittest.TestCase):
         )
 
 
+class TestInterfaceMultiDofState(unittest.TestCase):
+    def test_cruise_surge_with_simultaneous_yaw_hold_and_release(self):
+        st = interface.ManualCommandState(hold_grace_sec=0.5, manual_thrust=50.0)
+        # Step Surge cruise forward twice -> +30.0
+        st.step_cruise("W")
+        st.step_cruise("W")
+        self.assertAlmostEqual(st.effective_vector()[interface.SURGE], 30.0)
+
+        # Hold Yaw right ('d') simultaneously -> both SURGE=30 and YAW=+50 active
+        st.press_hold("d", now=1.0)
+        vec = st.effective_vector()
+        self.assertAlmostEqual(vec[interface.SURGE], 30.0)
+        self.assertAlmostEqual(vec[interface.YAW], 50.0)
+
+        # Adjust hold magnitude -> updates held Yaw live while keeping cruise Surge=30
+        st.adjust_magnitude(-15.0)
+        vec = st.effective_vector()
+        self.assertAlmostEqual(vec[interface.SURGE], 30.0)
+        self.assertAlmostEqual(vec[interface.YAW], 35.0)
+
+        # Release 'd' on timeout -> YAW returns to 0 while SURGE cruise remains +30
+        released = st.expire_keys(now=2.0)
+        self.assertEqual(released, [interface.YAW])
+        vec = st.effective_vector()
+        self.assertAlmostEqual(vec[interface.SURGE], 30.0)
+        self.assertAlmostEqual(vec[interface.YAW], 0.0)
+
+        # SPACE clears both cruise and held commands
+        st.clear_manual()
+        self.assertEqual(st.effective_vector(), [0.0] * interface.DOF_COUNT)
+
+    def test_wrap_deg_180_bounds(self):
+        self.assertAlmostEqual(interface.wrap_deg_180(185.0), -175.0)
+        self.assertAlmostEqual(interface.wrap_deg_180(-190.0), 170.0)
+
+
 if __name__ == "__main__":
     unittest.main()

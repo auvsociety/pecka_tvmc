@@ -223,21 +223,21 @@ Keys: `←→` select DoF · `↑↓` select field · `+`/`-` adjust & send · `
 > Surge and Sway closed-loop is blocked — no position sensor exists for those DoFs underwater.
 
 ### `interface.py`
-Manual ROV controller. Hold a key to thrust; release to stop. `h`/`j`/`k`/`l` toggle depth/pitch/roll/yaw PID on the fly.
+Multi-DoF manual ROV controller. Supports simultaneous Surge + Yaw + active PIDs, plus `override_capture` when nudging a PID-controlled DoF (`h`/`j`/`k`/`l` reload `config/pid_params.yaml` on toggle).
 ```bash
 ros2 run pecka_tvmc interface.py
 ```
 
-| Keys | DoF |
+| Keys | Action |
 |---|---|
-| `w`/`s` | Surge |
-| `a`/`d` | Yaw |
-| `z`/`x` | Heave |
-| `q`/`e` | Roll |
-| `u`/`i` | Pitch |
+| `w`/`s`, `W`/`S` | Surge hold / Surge cruise step ±15% (stays latched while steering) |
+| `a`/`d`, `A`/`D` | Yaw hold / Yaw cruise step ±15% |
+| `z`/`x`, `q`/`e`, `u`/`i` | Heave / Roll / Pitch hold (`OVR+PID` when PID is ON; captures depth/angle on release) |
+| `[`/`]`, `,`/`.` | Jog active PID target: Heave ±0.02 m / Yaw ±5° |
+| `+`/`-` | Adjust hold-key thrust step (default 50%) |
 | `h`/`j`/`k`/`l` | Toggle Heave / Pitch / Roll / Yaw PID |
-| `r` | Reset all |
-| `ESC` | Quit |
+| `SPACE` | Zero all manual & cruise thrusts (active PIDs stay ON) |
+| `r` / `ESC` | Reset all thrusters & PIDs / Quit |
 
 > **Note:** The vehicle uses a 6-thruster triangular configuration (3 Surge + 3 Heave, no Sway). Both `config/config.json` (allocation matrix, deadband, thrust maps) and `config/pid_params.yaml` (PID gains and limits) apply when using `interface.py` (`h`/`j`/`k`/`l` reload `config/pid_params.yaml` on toggle). For interactive live gain tuning and YAML export, use `pid_tuner.py`.
 
