@@ -111,8 +111,19 @@ class PidController {
     has_time_       = false;
   }
 
+  /// Reset dynamic state while priming output with feed-forward ko for bumpless resume.
+  void resetBumpless() {
+    integral_       = 0.0f;
+    deriv_filtered_ = 0.0f;
+    output_         = std::clamp(gains_.ko, limits_.output_min, limits_.output_max);
+    prev_current_   = current_;
+    has_time_       = false;
+  }
+
   [[nodiscard]] const Gains&  gains()    const { return gains_; }
   [[nodiscard]] const Limits& limits()   const { return limits_; }
+  [[nodiscard]] float         target()   const { return target_; }
+  [[nodiscard]] float         current()  const { return current_; }
   [[nodiscard]] float         output()   const { return output_; }
   [[nodiscard]] float         integral() const { return integral_; }
 

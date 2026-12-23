@@ -35,6 +35,7 @@ find_package(ament_index_cpp    REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DoF.msg"
   "msg/Command.msg"
+  "msg/ControllerState.msg"
   "msg/TargetPoint.msg"
   "msg/Thrust.msg"
   "msg/MultiDofThrust.msg"
