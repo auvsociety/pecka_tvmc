@@ -13,6 +13,7 @@
 
 #include "pecka_tvmc/msg/command.hpp"
 #include "pecka_tvmc/msg/do_f.hpp"
+#include "pecka_tvmc/msg/multi_dof_thrust.hpp"
 #include "pecka_tvmc/msg/sensor_data.hpp"
 #include "pecka_tvmc/msg/target_point.hpp"
 #include "pecka_tvmc/msg/thrust.hpp"
@@ -52,6 +53,7 @@ class MotionControllerNode : public rclcpp::Node {
   void commandCb(pecka_tvmc::msg::Command::SharedPtr msg);
   void targetPointCb(pecka_tvmc::msg::TargetPoint::SharedPtr msg);
   void thrustCb(pecka_tvmc::msg::Thrust::SharedPtr msg);
+  void multiDofThrustCb(pecka_tvmc::msg::MultiDofThrust::SharedPtr msg);
 
   // Service handlers
   void handleSetControlMode(
@@ -67,9 +69,11 @@ class MotionControllerNode : public rclcpp::Node {
   void computeAndPublish();
   void enterSafeState(const char* reason);
   void setControlMode(uint8_t dof, uint8_t mode);
+  void maybeWakeFromSetpoint(bool imu_ready, const char* source);
   void createControlTimer(double hz);
   [[nodiscard]] bool imuWatchdogDisabled() const noexcept;
   [[nodiscard]] bool spWatchdogDisabled() const noexcept;
+  [[nodiscard]] bool openLoopTimeoutDisabled() const noexcept;
 
   ThrusterConfig config_;
   std::string    config_path_;
@@ -78,6 +82,8 @@ class MotionControllerNode : public rclcpp::Node {
   std::array<PidController, DOF_COUNT> pids_;
   std::array<uint8_t, DOF_COUNT>       modes_;       // 0=closed, 1=open
   std::array<float,   DOF_COUNT>       dof_thrust_;
+  std::array<rclcpp::Time, DOF_COUNT>  last_open_t_;
+  std::array<bool,    DOF_COUNT>       has_open_cmd_{};
   std::vector<float>                   thr_thrust_;  // per-thruster
 
   std::atomic<bool> imu_ok_{false};
@@ -87,6 +93,7 @@ class MotionControllerNode : public rclcpp::Node {
   rclcpp::Time      last_sp_t_;
   double            imu_timeout_s_{0.5};
   double            sp_timeout_s_{2.0};
+  double            open_loop_timeout_s_{1.0};
 
   // QoS
   rclcpp::QoS sensor_qos_{rclcpp::QoS(10)
@@ -94,10 +101,11 @@ class MotionControllerNode : public rclcpp::Node {
   rclcpp::QoS cmd_qos_{rclcpp::QoS(50).reliable()};
 
   // Subscribers
-  rclcpp::Subscription<pecka_tvmc::msg::SensorData>::SharedPtr  sub_sd_;
-  rclcpp::Subscription<pecka_tvmc::msg::Command>::SharedPtr     sub_cmd_;
-  rclcpp::Subscription<pecka_tvmc::msg::TargetPoint>::SharedPtr sub_tgt_;
-  rclcpp::Subscription<pecka_tvmc::msg::Thrust>::SharedPtr      sub_thr_;
+  rclcpp::Subscription<pecka_tvmc::msg::SensorData>::SharedPtr     sub_sd_;
+  rclcpp::Subscription<pecka_tvmc::msg::Command>::SharedPtr        sub_cmd_;
+  rclcpp::Subscription<pecka_tvmc::msg::TargetPoint>::SharedPtr    sub_tgt_;
+  rclcpp::Subscription<pecka_tvmc::msg::Thrust>::SharedPtr         sub_thr_;
+  rclcpp::Subscription<pecka_tvmc::msg::MultiDofThrust>::SharedPtr sub_multi_thr_;
 
   // Publisher
   rclcpp::Publisher<pecka_tvmc::msg::ThrustVector>::SharedPtr   pub_tv_;
