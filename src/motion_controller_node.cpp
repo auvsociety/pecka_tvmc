@@ -26,6 +26,9 @@ MotionControllerNode::MotionControllerNode(const rclcpp::NodeOptions& opts)
   last_imu_t_ = last_sp_t_ = now();
   last_open_t_.fill(last_sp_t_);
   has_open_cmd_.fill(false);
+  manual_thrust_.fill(0.0f);
+  override_active_.fill(false);
+  has_sensor_.fill(false);
   RCLCPP_INFO(get_logger(), "MotionControllerNode ready — %d thrusters (safe until IMU & setpoint)",
               config_.spec.number_of_thrusters);
 }
@@ -54,6 +57,8 @@ void MotionControllerNode::declareParameters() {
   declare_parameter("imu_timeout_sec",         0.5, desc("SensorData watchdog timeout s (>=3600 or <=0 disables)"));
   declare_parameter("setpoint_timeout_sec",    2.0, desc("Setpoint watchdog timeout s (>=3600 or <=0 disables)"));
   declare_parameter("open_loop_timeout_sec",   1.0, desc("Per-DoF open-loop command TTL s (>=3600 or <=0 disables)"));
+  declare_parameter("manual_pid_mode", "override_capture",
+      desc("Manual input behavior on CLOSED_LOOP DoFs: override_capture | additive | reject"));
 
   for (uint8_t d = 0; d < DOF_COUNT; ++d) {
     if (!dofHasPid(d)) continue;
@@ -81,6 +86,12 @@ void MotionControllerNode::loadConfig() {
   imu_timeout_s_       = get_parameter("imu_timeout_sec").as_double();
   sp_timeout_s_        = get_parameter("setpoint_timeout_sec").as_double();
   open_loop_timeout_s_ = get_parameter("open_loop_timeout_sec").as_double();
+  const std::string mode_str = get_parameter("manual_pid_mode").as_string();
+  if (!parseManualPidMode(mode_str, manual_pid_mode_)) {
+    RCLCPP_WARN(get_logger(),
+        "Unknown manual_pid_mode '%s' — defaulting to 'override_capture'", mode_str.c_str());
+    manual_pid_mode_ = ManualPidMode::OVERRIDE_CAPTURE;
+  }
   try {
     config_ = loadThrusterConfig(config_path_);
   } catch (const std::exception& e) {
@@ -93,9 +104,11 @@ void MotionControllerNode::loadConfig() {
 void MotionControllerNode::initControllers() {
   std::lock_guard<std::mutex> lk(state_mtx_);
   for (uint8_t d = 0; d < DOF_COUNT; ++d) {
-    modes_[d]        = pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP;
-    dof_thrust_[d]   = 0.0f;
-    has_open_cmd_[d] = false;
+    modes_[d]           = pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP;
+    dof_thrust_[d]      = 0.0f;
+    manual_thrust_[d]   = 0.0f;
+    override_active_[d] = false;
+    has_open_cmd_[d]    = false;
     if (dofHasPid(d)) applyParamsToPid(d);
   }
   // Angular DoFs use shortest-path error
@@ -135,6 +148,8 @@ void MotionControllerNode::setupPublishers() {
   // Normalised per-thruster thrust vector → PwmBridgeNode & diagnostics (RELIABLE so zeros never drop)
   pub_tv_ = create_publisher<pecka_tvmc::msg::ThrustVector>(
       "/pecka_tvmc/thrust", cmd_qos_);
+  pub_state_ = create_publisher<pecka_tvmc::msg::ControllerState>(
+      "/pecka_tvmc/controller_state", sensor_qos_);
 }
 
 // ── setupServices
@@ -176,6 +191,14 @@ bool MotionControllerNode::spWatchdogDisabled() const noexcept {
 
 bool MotionControllerNode::openLoopTimeoutDisabled() const noexcept {
   return open_loop_timeout_s_ <= 0.0 || open_loop_timeout_s_ >= 3600.0;
+}
+
+bool MotionControllerNode::parseManualPidMode(
+    const std::string& name, ManualPidMode& out) noexcept {
+  if (name == "override_capture") { out = ManualPidMode::OVERRIDE_CAPTURE; return true; }
+  if (name == "additive")         { out = ManualPidMode::ADDITIVE;         return true; }
+  if (name == "reject")           { out = ManualPidMode::REJECT;           return true; }
+  return false;
 }
 
 // ── controlLoopCb
@@ -238,37 +261,59 @@ void MotionControllerNode::sensorDataCb(
       {YAW,   msg->yaw},
   };
   for (auto& f : feeds) {
-    if (modes_[f.dof] == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP)
+    if (std::isfinite(f.val)) {
       pids_[f.dof].setCurrent(f.val);
+      has_sensor_[f.dof] = true;
+    }
   }
-  if (msg->depth_valid &&
-      modes_[HEAVE] == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP) {
+  if (msg->depth_valid && std::isfinite(msg->depth)) {
     pids_[HEAVE].setCurrent(msg->depth);
+    has_sensor_[HEAVE] = true;
   }
 }
 
 // ── computeAndPublish
 void MotionControllerNode::computeAndPublish() {
   std::vector<float> out_thrust;
+  pecka_tvmc::msg::ControllerState state_msg;
   const auto stamp = now();
   const double now_sec = stamp.seconds();
 
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    // Update closed-loop PID outputs & expire stale open-loop commands (only when active)
+    // Update closed-loop PID outputs, handle manual-over-PID, and expire stale manual commands
     if (!safe_.load()) {
       const bool check_open_ttl = !openLoopTimeoutDisabled();
       for (uint8_t d = 0; d < DOF_COUNT; ++d) {
-        if (modes_[d] == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP) {
-          dof_thrust_[d] = pids_[d].update(now_sec);
-        } else if (check_open_ttl && has_open_cmd_[d]) {
+        if (check_open_ttl && has_open_cmd_[d]) {
           const double open_age = (stamp - last_open_t_[d]).nanoseconds() * 1e-9;
           if (open_age > open_loop_timeout_s_) {
-            dof_thrust_[d]   = 0.0f;
-            has_open_cmd_[d] = false;
-            RCLCPP_INFO(get_logger(),
-                "[WDG] Open-loop %s command stale (%.2f s) — zeroed",
-                kDofNames[d], open_age);
+            if (modes_[d] == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP) {
+              releaseClosedLoopManualLocked(d, "timeout");
+            } else {
+              dof_thrust_[d]   = 0.0f;
+              has_open_cmd_[d] = false;
+              RCLCPP_INFO(get_logger(),
+                  "[WDG] Open-loop %s command stale (%.2f s) — zeroed",
+                  kDofNames[d], open_age);
+            }
+          }
+        }
+
+        if (modes_[d] == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP) {
+          if (override_active_[d]) {
+            if (manual_pid_mode_ == ManualPidMode::OVERRIDE_CAPTURE) {
+              dof_thrust_[d] = manual_thrust_[d];
+            } else if (manual_pid_mode_ == ManualPidMode::ADDITIVE) {
+              const auto& lim = pids_[d].limits();
+              dof_thrust_[d] = std::clamp(
+                  pids_[d].update(now_sec) + manual_thrust_[d],
+                  lim.output_min, lim.output_max);
+            } else {
+              dof_thrust_[d] = pids_[d].update(now_sec);
+            }
+          } else {
+            dof_thrust_[d] = pids_[d].update(now_sec);
           }
         }
       }
@@ -295,6 +340,16 @@ void MotionControllerNode::computeAndPublish() {
       for (float& v : thr_thrust_) v *= scale;
     }
     out_thrust = thr_thrust_;
+
+    state_msg.header.stamp    = stamp;
+    state_msg.header.frame_id = "base_link";
+    for (uint8_t d = 0; d < DOF_COUNT; ++d) {
+      state_msg.modes[d]           = modes_[d];
+      state_msg.override_active[d] = override_active_[d];
+      state_msg.targets[d]         = pids_[d].target();
+      state_msg.measurements[d]    = pids_[d].current();
+      state_msg.dof_thrust[d]      = dof_thrust_[d];
+    }
   }
 
   // Stamped thruster vector → PwmBridgeNode & diagnostics
@@ -303,6 +358,7 @@ void MotionControllerNode::computeAndPublish() {
   tv.header.frame_id = "base_link";
   tv.thrust          = std::move(out_thrust);
   pub_tv_->publish(tv);
+  pub_state_->publish(state_msg);
 }
 
 // ── enterSafeState
@@ -312,8 +368,10 @@ void MotionControllerNode::enterSafeState(const char* reason) {
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     for (uint8_t d = 0; d < DOF_COUNT; ++d) {
-      dof_thrust_[d]   = 0.0f;
-      has_open_cmd_[d] = false;
+      dof_thrust_[d]      = 0.0f;
+      manual_thrust_[d]   = 0.0f;
+      override_active_[d] = false;
+      has_open_cmd_[d]    = false;
     }
     std::fill(thr_thrust_.begin(), thr_thrust_.end(), 0.0f);
     for (auto& p : pids_) p.reset();
@@ -323,12 +381,75 @@ void MotionControllerNode::enterSafeState(const char* reason) {
 
 // ── setControlMode
 void MotionControllerNode::setControlMode(uint8_t dof, uint8_t mode) {
-  modes_[dof]        = mode;
-  has_open_cmd_[dof] = false;
+  modes_[dof]           = mode;
+  has_open_cmd_[dof]    = false;
+  manual_thrust_[dof]   = 0.0f;
+  override_active_[dof] = false;
   if (mode == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP)
     pids_[dof].reset();
   else
     dof_thrust_[dof] = 0.0f;
+}
+
+void MotionControllerNode::releaseClosedLoopManualLocked(uint8_t dof, const char* reason) {
+  manual_thrust_[dof]   = 0.0f;
+  override_active_[dof] = false;
+  has_open_cmd_[dof]    = false;
+  if (manual_pid_mode_ == ManualPidMode::OVERRIDE_CAPTURE) {
+    if (has_sensor_[dof]) {
+      const float captured = pids_[dof].current();
+      pids_[dof].setTarget(captured);
+      pids_[dof].resetBumpless();
+      RCLCPP_INFO(get_logger(),
+          "[DoF %s] Override ended (%s) — captured target %.3f",
+          kDofNames[dof], reason, captured);
+    } else {
+      pids_[dof].resetBumpless();
+    }
+  }
+}
+
+bool MotionControllerNode::applyManualThrustLocked(
+    uint8_t dof, float thrust, const rclcpp::Time& t) {
+  if (modes_[dof] == pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP) {
+    dof_thrust_[dof]   = thrust;
+    last_open_t_[dof]  = t;
+    has_open_cmd_[dof] = (std::abs(thrust) > 1e-6f);
+    return true;
+  }
+
+  if (manual_pid_mode_ == ManualPidMode::REJECT) {
+    if (std::abs(thrust) > 1e-4f) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
+          "[DoF %s] Closed-loop active (manual_pid_mode=reject), cannot set thrust",
+          kDofNames[dof]);
+    }
+    return false;
+  }
+
+  if (std::abs(thrust) > 1e-4f) {
+    const auto& lim = pids_[dof].limits();
+    const bool entering = !override_active_[dof];
+    manual_thrust_[dof]   = std::clamp(thrust, lim.output_min, lim.output_max);
+    override_active_[dof] = true;
+    last_open_t_[dof]     = t;
+    has_open_cmd_[dof]    = true;
+    if (manual_pid_mode_ == ManualPidMode::OVERRIDE_CAPTURE) {
+      dof_thrust_[dof] = manual_thrust_[dof];
+      if (entering) {
+        RCLCPP_INFO(get_logger(),
+            "[DoF %s] Manual override active (thrust=%.1f)",
+            kDofNames[dof], manual_thrust_[dof]);
+      }
+    }
+    return true;
+  }
+
+  if (override_active_[dof]) {
+    releaseClosedLoopManualLocked(dof, "manual release");
+    return true;
+  }
+  return false;
 }
 
 void MotionControllerNode::maybeWakeFromSetpoint(bool imu_ready, const char* source) {
@@ -376,19 +497,18 @@ void MotionControllerNode::thrustCb(pecka_tvmc::msg::Thrust::SharedPtr msg) {
   if (msg->dof >= DOF_COUNT || !std::isfinite(msg->thrust)) return;
   const auto t = now();
   bool imu_ready = false;
+  bool applied = false;
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
-    if (modes_[msg->dof] != pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP) {
-      RCLCPP_ERROR(get_logger(), "[DoF %d] Closed-loop active, cannot set thrust", msg->dof);
-      return;
+    applied = applyManualThrustLocked(msg->dof, msg->thrust, t);
+    if (applied) {
+      last_sp_t_ = t;
+      imu_ready = imu_ok_.load() || imuWatchdogDisabled();
     }
-    dof_thrust_[msg->dof]   = msg->thrust;
-    last_open_t_[msg->dof]  = t;
-    has_open_cmd_[msg->dof] = (std::abs(msg->thrust) > 1e-6f);
-    last_sp_t_ = t;
-    imu_ready = imu_ok_.load() || imuWatchdogDisabled();
   }
-  maybeWakeFromSetpoint(imu_ready, "Manual thrust");
+  if (applied) {
+    maybeWakeFromSetpoint(imu_ready, "Manual thrust");
+  }
 }
 
 void MotionControllerNode::multiDofThrustCb(pecka_tvmc::msg::MultiDofThrust::SharedPtr msg) {
@@ -407,22 +527,19 @@ void MotionControllerNode::multiDofThrustCb(pecka_tvmc::msg::MultiDofThrust::Sha
     std::lock_guard<std::mutex> lk(state_mtx_);
     for (uint8_t d = 0; d < DOF_COUNT; ++d) {
       const bool masked = (msg->active_mask & (1u << d)) != 0;
-      if (modes_[d] != pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP) {
-        if (masked && std::abs(msg->thrust[d]) > 1e-4f) {
-          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-              "[DoF %s] Closed-loop active, skipping multi-DoF open-loop thrust", kDofNames[d]);
-        }
-        continue;
-      }
       if (masked) {
-        dof_thrust_[d]   = msg->thrust[d];
-        last_open_t_[d]  = t;
-        has_open_cmd_[d] = (std::abs(msg->thrust[d]) > 1e-6f);
-        applied_any = true;
+        if (applyManualThrustLocked(d, msg->thrust[d], t)) {
+          applied_any = true;
+        }
       } else if (msg->clear_unmasked) {
-        dof_thrust_[d]   = 0.0f;
-        has_open_cmd_[d] = false;
-        applied_any = true;
+        if (modes_[d] == pecka_tvmc::srv::SetControlMode::Request::OPEN_LOOP) {
+          dof_thrust_[d]   = 0.0f;
+          has_open_cmd_[d] = false;
+          applied_any = true;
+        } else if (override_active_[d]) {
+          releaseClosedLoopManualLocked(d, "multi-DoF clear");
+          applied_any = true;
+        }
       }
     }
     if (applied_any) {
@@ -495,6 +612,29 @@ MotionControllerNode::onParamChange(const std::vector<rclcpp::Parameter>& params
     }
     if (name == "open_loop_timeout_sec") {
       open_loop_timeout_s_ = p.as_double();
+      continue;
+    }
+    if (name == "manual_pid_mode") {
+      ManualPidMode parsed{};
+      const std::string s = p.as_string();
+      if (!parseManualPidMode(s, parsed)) {
+        r.successful = false;
+        r.reason = "manual_pid_mode must be 'override_capture', 'additive', or 'reject'";
+        return r;
+      }
+      if (manual_pid_mode_ != parsed) {
+        for (uint8_t d = 0; d < DOF_COUNT; ++d) {
+          if (override_active_[d]) {
+            manual_thrust_[d]   = 0.0f;
+            override_active_[d] = false;
+            has_open_cmd_[d]    = false;
+            if (modes_[d] == pecka_tvmc::srv::SetControlMode::Request::CLOSED_LOOP) {
+              pids_[d].resetBumpless();
+            }
+          }
+        }
+        manual_pid_mode_ = parsed;
+      }
       continue;
     }
     if (name == "control_loop_hz") {

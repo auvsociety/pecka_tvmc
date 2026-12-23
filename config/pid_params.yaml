@@ -12,7 +12,8 @@ motion_controller:
     control_loop_hz:       100.0
     imu_timeout_sec:         0.5      # WDG: safe-state if SensorData stalls > 0.5 s
     setpoint_timeout_sec:    2.0      # WDG: safe-state if no setpoint > 2 s
-    open_loop_timeout_sec:   1.0      # TTL: auto-zero open-loop DoF if unrefreshed > 1 s
+    open_loop_timeout_sec:   1.0      # TTL: auto-zero open-loop DoF / end override if stale > 1 s
+    manual_pid_mode: "override_capture"  # override_capture | additive | reject
 
     # ── HEAVE (depth control) ─────────────────────────────────────────────
     # Only feedback-capable DoFs (heave, roll, pitch, yaw) have PID controllers;

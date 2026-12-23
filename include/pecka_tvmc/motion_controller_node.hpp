@@ -12,6 +12,7 @@
 #include "pecka_tvmc/thruster_config.hpp"
 
 #include "pecka_tvmc/msg/command.hpp"
+#include "pecka_tvmc/msg/controller_state.hpp"
 #include "pecka_tvmc/msg/do_f.hpp"
 #include "pecka_tvmc/msg/multi_dof_thrust.hpp"
 #include "pecka_tvmc/msg/sensor_data.hpp"
@@ -65,15 +66,24 @@ class MotionControllerNode : public rclcpp::Node {
   onParamChange(const std::vector<rclcpp::Parameter>& params);
   void applyParamsToPid(uint8_t dof);
 
+  enum class ManualPidMode : uint8_t {
+    OVERRIDE_CAPTURE = 0,
+    ADDITIVE         = 1,
+    REJECT           = 2,
+  };
+
   // Control math
   void computeAndPublish();
   void enterSafeState(const char* reason);
   void setControlMode(uint8_t dof, uint8_t mode);
+  bool applyManualThrustLocked(uint8_t dof, float thrust, const rclcpp::Time& t);
+  void releaseClosedLoopManualLocked(uint8_t dof, const char* reason);
   void maybeWakeFromSetpoint(bool imu_ready, const char* source);
   void createControlTimer(double hz);
   [[nodiscard]] bool imuWatchdogDisabled() const noexcept;
   [[nodiscard]] bool spWatchdogDisabled() const noexcept;
   [[nodiscard]] bool openLoopTimeoutDisabled() const noexcept;
+  static bool parseManualPidMode(const std::string& name, ManualPidMode& out) noexcept;
 
   ThrusterConfig config_;
   std::string    config_path_;
@@ -82,6 +92,9 @@ class MotionControllerNode : public rclcpp::Node {
   std::array<PidController, DOF_COUNT> pids_;
   std::array<uint8_t, DOF_COUNT>       modes_;       // 0=closed, 1=open
   std::array<float,   DOF_COUNT>       dof_thrust_;
+  std::array<float,   DOF_COUNT>       manual_thrust_{};
+  std::array<bool,    DOF_COUNT>       override_active_{};
+  std::array<bool,    DOF_COUNT>       has_sensor_{};
   std::array<rclcpp::Time, DOF_COUNT>  last_open_t_;
   std::array<bool,    DOF_COUNT>       has_open_cmd_{};
   std::vector<float>                   thr_thrust_;  // per-thruster
@@ -94,6 +107,7 @@ class MotionControllerNode : public rclcpp::Node {
   double            imu_timeout_s_{0.5};
   double            sp_timeout_s_{2.0};
   double            open_loop_timeout_s_{1.0};
+  ManualPidMode     manual_pid_mode_{ManualPidMode::OVERRIDE_CAPTURE};
 
   // QoS
   rclcpp::QoS sensor_qos_{rclcpp::QoS(10)
@@ -107,8 +121,9 @@ class MotionControllerNode : public rclcpp::Node {
   rclcpp::Subscription<pecka_tvmc::msg::Thrust>::SharedPtr         sub_thr_;
   rclcpp::Subscription<pecka_tvmc::msg::MultiDofThrust>::SharedPtr sub_multi_thr_;
 
-  // Publisher
-  rclcpp::Publisher<pecka_tvmc::msg::ThrustVector>::SharedPtr   pub_tv_;
+  // Publishers
+  rclcpp::Publisher<pecka_tvmc::msg::ThrustVector>::SharedPtr    pub_tv_;
+  rclcpp::Publisher<pecka_tvmc::msg::ControllerState>::SharedPtr pub_state_;
 
   // Service
   rclcpp::Service<pecka_tvmc::srv::SetControlMode>::SharedPtr svc_mode_;
